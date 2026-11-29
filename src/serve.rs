@@ -14,8 +14,11 @@
 //! (Prometheus text), `/robots.txt`, `/opensearch.xml`. POST endpoints (behind
 //! a `Bearer` admin token, with an optional public-submit path): `/add`
 //! (submit onion seeds through the abuse filter and `add_seed`'s caps),
-//! `/purge` (block a host and delete its pages), `/recrawl` (requeue due
-//! pages).
+//! `/purge` (block a host and delete its pages), `/purge-set` (the same for
+//! every address of a mirror set), `/mirrors/pin` (pin or unpin the root of a
+//! contested mirror set), `/recrawl` (requeue due pages). `/mirrors?host=` and
+//! `/api/mirrors?host=` show a host's mirror set; `/api/mirror-sets` lists
+//! them.
 //!
 //! # Writes are durable
 //!
@@ -46,7 +49,7 @@ use crate::inbox::{AppendError, Inbox};
 use crate::lang::known_languages;
 use crate::onion::normalize_host;
 use crate::ratelimit::TokenBucket;
-use crate::store::{Caps, Facets, SearchHit, Store};
+use crate::store::{Caps, Facets, MirrorSet, MirrorStatus, SearchHit, Store};
 use crate::submit::{submit_many, SubmitResult, SubmitSummary};
 use crawlcore::urlparse::{parse_qsl, urlencode};
 
@@ -696,6 +699,7 @@ fn result_html(h: &SearchHit) -> String {
             items.join("")
         )
     };
+    let mirrors = format!("{}{mirrors}", mirror_note_html(h));
     format!(
         "<div class=result>\
 <div class=title>{t}</div>\
@@ -709,6 +713,71 @@ fn result_html(h: &SearchHit) -> String {
         host = esc(&h.host),
         lang = esc(h.lang.as_deref().filter(|l| !l.is_empty()).unwrap_or("un")),
         seen = fmt_time(h.last_seen),
+    )
+}
+
+/// What a result's mirror set says about it: a warning on a clone, the
+/// unlisted copies under a real result. Empty outside a set, so a plain result
+/// renders as the Python reference does.
+fn mirror_note_html(h: &SearchHit) -> String {
+    let set_link = |host: &str| {
+        format!(
+            "<a href='/mirrors?{}'>{}</a>",
+            urlencode(&[("host".to_string(), host.to_string())]),
+            esc(host)
+        )
+    };
+    let mut out = String::new();
+    if h.mirror_status == Some(MirrorStatus::Clone) {
+        out.push_str(&format!(
+            "<div class=meta style='color:#b45309'>⚠ copies {} but is not on that site's own mirror list: \
+possibly a phishing clone</div>",
+            set_link(h.mirror_of.as_deref().unwrap_or(&h.host))
+        ));
+    }
+    if !h.clones.is_empty() {
+        let items: Vec<String> = h
+            .clones
+            .iter()
+            .map(|m| format!("<li>{}</li>", esc(m)))
+            .collect();
+        out.push_str(&format!(
+            "<details class=mirrors style='color:#b45309'><summary>⚠ {} cop{} at address{} the site does not list (possible phishing)</summary><ul>{}</ul></details>",
+            h.clones.len(),
+            if h.clones.len() == 1 { "y" } else { "ies" },
+            if h.clones.len() == 1 { "" } else { "es" },
+            items.join("")
+        ));
+    }
+    out
+}
+
+/// A mirror set as JSON.
+fn set_json(set: &MirrorSet) -> String {
+    let members: Vec<String> = set
+        .members
+        .iter()
+        .map(|m| {
+            format!(
+                "{{\"host\":\"{}\",\"status\":\"{}\",\"up\":{},\"last_ok\":{},\"listed_by\":{},\"publishes_list\":{},\"pinned\":{}}}",
+                json_str(&m.host),
+                m.status.as_str(),
+                m.up,
+                opt_num(m.last_ok),
+                m.listed_by,
+                m.publishes_list,
+                m.pinned
+            )
+        })
+        .collect();
+    format!(
+        "{{\"primary\":\"{}\",\"declared\":{},\"pinned\":{},\"contested\":{},\"clones\":{},\"members\":[{}]}}",
+        json_str(set.primary()),
+        set.declared,
+        set.pinned,
+        set.contested,
+        set.clones(),
+        members.join(",")
     )
 }
 
@@ -1031,6 +1100,8 @@ impl SearchServer {
             return match path {
                 "/add" => self.do_add(&params, body, auth),
                 "/purge" => self.do_purge(&params, body, auth),
+                "/purge-set" => self.do_purge_set(&params, body, auth),
+                "/mirrors/pin" => self.do_pin(&params, body, auth),
                 "/recrawl" => self.do_recrawl(auth),
                 _ => Resp::json(404, "{\"error\":\"not found\"}".to_string()),
             };
@@ -1053,6 +1124,9 @@ impl SearchServer {
             "/stats" => self.html_stats(),
             "/api/stats" => self.api_stats(),
             "/cached" => self.cached(&params),
+            "/mirrors" => self.html_mirrors(&params),
+            "/api/mirrors" => self.api_mirrors(&params),
+            "/api/mirror-sets" => self.api_mirror_sets(&params),
             "/health" => self.health(),
             "/metrics" => self.metrics(),
             "/robots.txt" => Resp::text(200, "text/plain; charset=utf-8", ROBOTS.to_string()),
@@ -1167,7 +1241,7 @@ This index serves .onion pages only.</p>",
                 .map(|m| format!("\"{}\"", json_str(m)))
                 .collect();
             items.push(format!(
-                "{{\"url\":\"{}\",\"title\":{},\"host\":\"{}\",\"lang\":{},\"snippet\":\"{}\",\"rank\":{},\"fetched_at\":{},\"last_seen\":{},\"mirrors\":[{}]}}",
+                "{{\"url\":\"{}\",\"title\":{},\"host\":\"{}\",\"lang\":{},\"snippet\":\"{}\",\"rank\":{},\"fetched_at\":{},\"last_seen\":{},\"mirrors\":[{}],\"mirror_status\":{},\"mirror_of\":{},\"clones\":[{}]}}",
                 json_str(&h.url),
                 h.title.as_ref().map(|t| format!("\"{}\"", json_str(t))).unwrap_or_else(|| "null".to_string()),
                 json_str(&h.host),
@@ -1177,6 +1251,18 @@ This index serves .onion pages only.</p>",
                 opt_num(h.fetched_at),
                 opt_num(h.last_seen),
                 mirrors.join(","),
+                h.mirror_status
+                    .map(|st| format!("\"{}\"", st.as_str()))
+                    .unwrap_or_else(|| "null".to_string()),
+                h.mirror_of
+                    .as_ref()
+                    .map(|p| format!("\"{}\"", json_str(p)))
+                    .unwrap_or_else(|| "null".to_string()),
+                h.clones
+                    .iter()
+                    .map(|c| format!("\"{}\"", json_str(c)))
+                    .collect::<Vec<_>>()
+                    .join(","),
             ));
         }
         let out = format!(
@@ -1300,6 +1386,17 @@ This index serves .onion pages only.</p>",
                 g(k)
             ));
         }
+        let sets = store.mirror_sets();
+        for (k, v) in [
+            ("mirror_sets", sets.len()),
+            ("mirror_clones", sets.iter().map(MirrorSet::clones).sum()),
+            (
+                "mirror_contested",
+                sets.iter().filter(|s| s.contested).count(),
+            ),
+        ] {
+            b.push_str(&format!("<tr><td>{k}</td><td class=mono>{v}</td></tr>"));
+        }
         b.push_str("</tbody></table>");
         if !ec.is_empty() {
             let mut kinds: Vec<(&String, &usize)> = ec.iter().collect();
@@ -1316,6 +1413,16 @@ This index serves .onion pages only.</p>",
     fn api_stats(&self) -> Resp {
         let store = self.store.lock().expect("store lock");
         let mut entries: Vec<(&str, i64)> = store.metrics().into_iter().collect();
+        let sets = store.mirror_sets();
+        entries.push(("mirror_sets", sets.len() as i64));
+        entries.push((
+            "mirror_clones",
+            sets.iter().map(MirrorSet::clones).sum::<usize>() as i64,
+        ));
+        entries.push((
+            "mirror_contested",
+            sets.iter().filter(|s| s.contested).count() as i64,
+        ));
         entries.sort_by(|a, b| a.0.cmp(b.0));
         let items: Vec<String> = entries
             .iter()
@@ -1540,6 +1647,9 @@ offline. Text only; no scripts or media.</p>\
                     )
                 })
                 .collect();
+            // a blocked host leaves its mirror set: a purged clone stops
+            // being listed under the real site at once
+            store.compute_mirror_sets();
             // Always a real change even when 0 pages were removed: the host is
             // now `blocked`, which is what keeps it out of future crawls.
             (purged, true)
@@ -1554,6 +1664,213 @@ offline. Text only; no scripts or media.</p>\
                 purged.join(","),
                 commit.json_fields()
             ),
+        )
+    }
+
+    /// `POST /purge-set` — admin: purge every address of each `host`'s mirror
+    /// set (each `host` alone when it is in no set), and commit.
+    fn do_purge_set(&self, params: &[(String, String)], body: &str, auth: Option<&str>) -> Resp {
+        if !self.admin_ok(auth) {
+            return self.auth_error();
+        }
+        let form = parse_qsl(body, true);
+        let hosts: Vec<String> = form
+            .iter()
+            .chain(params.iter())
+            .filter(|(k, _)| k == "host")
+            .map(|(_, v)| v.clone())
+            .collect();
+        if hosts.is_empty() {
+            return Resp::json(400, "{\"error\":\"no host provided\"}".to_string());
+        }
+        let (purged, commit) = match self.mutate(|store| {
+            let mut out: Vec<String> = Vec::new();
+            for h in &hosts {
+                for (host, removed) in store.purge_mirror_set(h) {
+                    out.push(format!(
+                        "{{\"host\":\"{}\",\"pages_removed\":{}}}",
+                        json_str(&host),
+                        removed
+                    ));
+                }
+            }
+            (out, true)
+        }) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        Resp::json(
+            commit.status(),
+            format!(
+                "{{\"purged\":[{}]{}}}",
+                purged.join(","),
+                commit.json_fields()
+            ),
+        )
+    }
+
+    /// `POST /mirrors/pin` — admin: `host=…` pins it as the root of its mirror
+    /// set; `pin=0` unpins it. Answers with the set as it now stands.
+    fn do_pin(&self, params: &[(String, String)], body: &str, auth: Option<&str>) -> Resp {
+        if !self.admin_ok(auth) {
+            return self.auth_error();
+        }
+        let form = parse_qsl(body, true);
+        let field = |name: &str| {
+            form.iter()
+                .chain(params.iter())
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        let Some(host) = field("host").filter(|h| !h.trim().is_empty()) else {
+            return Resp::json(400, "{\"error\":\"no host provided\"}".to_string());
+        };
+        let on = field("pin").is_none_or(|v| v != "0");
+        let (set, commit) = match self.mutate(|store| {
+            store.pin_mirror_root(&host, on);
+            let set = store
+                .mirror_set(&host)
+                .map_or_else(|| "null".to_string(), set_json);
+            (set, true)
+        }) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        Resp::json(
+            commit.status(),
+            format!(
+                "{{\"host\":\"{}\",\"pinned\":{on},\"set\":{set}{}}}",
+                json_str(&normalize_host(&host)),
+                commit.json_fields()
+            ),
+        )
+    }
+
+    /// `GET /api/mirrors?host=` — the host's mirror set, or `null`.
+    fn api_mirrors(&self, params: &[(String, String)]) -> Resp {
+        let Some(host) = get(params, "host").filter(|h| !h.is_empty()) else {
+            return Resp::json(400, "{\"error\":\"need host\"}".to_string());
+        };
+        let store = self.store.lock().expect("store lock");
+        let host = normalize_host(host);
+        let set = store
+            .mirror_set(&host)
+            .map_or_else(|| "null".to_string(), set_json);
+        let list = store.mirror_list(&host).map_or_else(
+            || "null".to_string(),
+            |l| {
+                format!(
+                    "{{\"fetched_at\":{},\"present\":{},\"hosts\":[{}]}}",
+                    opt_num(Some(l.fetched_at)),
+                    l.present,
+                    l.hosts
+                        .iter()
+                        .map(|h| format!("\"{}\"", json_str(h)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            },
+        );
+        Resp::json(
+            200,
+            format!(
+                "{{\"host\":\"{}\",\"set\":{set},\"mirrors_txt\":{list}}}",
+                json_str(&host)
+            ),
+        )
+    }
+
+    /// `GET /api/mirror-sets?limit=&offset=&filter=contested|clones` — the
+    /// sets, biggest first.
+    fn api_mirror_sets(&self, params: &[(String, String)]) -> Resp {
+        let limit = get(params, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(50)
+            .clamp(1, 500);
+        let offset = get(params, "offset")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let filter = get(params, "filter").unwrap_or("");
+        let store = self.store.lock().expect("store lock");
+        let chosen: Vec<&MirrorSet> = store
+            .mirror_sets()
+            .iter()
+            .filter(|s| match filter {
+                "contested" => s.contested,
+                "clones" => s.clones() > 0,
+                _ => true,
+            })
+            .collect();
+        let items: Vec<String> = chosen
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|s| set_json(s))
+            .collect();
+        Resp::json(
+            200,
+            format!(
+                "{{\"total\":{},\"sets\":[{}]}}",
+                chosen.len(),
+                items.join(",")
+            ),
+        )
+    }
+
+    /// `GET /mirrors?host=` — the host's mirror set as a page.
+    fn html_mirrors(&self, params: &[(String, String)]) -> Resp {
+        let host = normalize_host(get(params, "host").unwrap_or(""));
+        let store = self.store.lock().expect("store lock");
+        let mut b = String::from(BACK);
+        b.push_str(&format!("<h1>Mirrors of {}</h1>", esc(&host)));
+        let Some(set) = store.mirror_set(&host) else {
+            b.push_str(
+                "<p class=muted>This address is in no mirror set: no other address \
+lists it in its <code>/mirrors.txt</code> or serves the same front page.</p>",
+            );
+            return Resp::html(200, layout("mirrors — onioncrawler", &b));
+        };
+        let what = if set.declared {
+            "The site publishes a <code>/mirrors.txt</code>. The addresses it lists are \
+its mirrors; the others copy it without being listed and may be phishing clones."
+        } else {
+            "Nobody in this set publishes a <code>/mirrors.txt</code>, so none of these \
+addresses can be confirmed as the site's own."
+        };
+        b.push_str(&format!("<p>{what}</p>"));
+        if set.contested {
+            b.push_str(
+                "<p style='color:#b45309'>⚠ Contested: addresses that are not listed publish a \
+list of their own.</p>",
+            );
+        }
+        if set.pinned {
+            b.push_str("<p class=muted>The operator pinned this set's root.</p>");
+        }
+        b.push_str(
+            "<table class=list><thead><tr><th>address</th><th>status</th><th>up</th>\
+<th>last seen up</th><th>listed by</th></tr></thead><tbody>",
+        );
+        for m in &set.members {
+            let label = match m.status {
+                MirrorStatus::Primary => "primary",
+                MirrorStatus::Mirror => "mirror",
+                MirrorStatus::Clone => "⚠ clone",
+                MirrorStatus::Unverified => "unverified",
+            };
+            b.push_str(&format!(
+                "<tr><td class=mono>{}</td><td>{label}{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc(&m.host),
+                if m.pinned { " (pinned)" } else { "" },
+                if m.up { "yes" } else { "no" },
+                fmt_time(m.last_ok),
+                m.listed_by
+            ));
+        }
+        b.push_str("</tbody></table>");
+        Resp::html(
+            200,
+            layout(&format!("mirrors of {host} — onioncrawler"), &b),
         )
     }
 
@@ -3092,5 +3409,186 @@ placeholder='search indexed .onion pages' autofocus>\
         let srv = SearchServer::new(Arc::new(Mutex::new(s)), "");
         let b = body(&srv.route("GET", "/api/search?q=home", "", None));
         assert!(b.contains("\"count\":2"), "{b}");
+    }
+
+    /// a, b, c are one site (a and b list all three); d copies the front page
+    /// and lists only a and itself; d also has a login page of its own.
+    fn server_with_mirror_set() -> (SearchServer, [String; 4]) {
+        let hosts = ['a', 'b', 'c', 'd'].map(|c| format!("{}.onion", c.to_string().repeat(56)));
+        let front = "Welcome to the Example Market. Browse vendors, read reviews and check \
+out with escrow. Always verify the address against our mirror list.";
+        let mut s = Store::new();
+        let put = |s: &mut Store, host: &str, path: &str, title: &str, text: &str, t: f64| {
+            s.store_page(
+                &format!("http://{host}{path}"),
+                host,
+                Some(title),
+                Some(text),
+                Some(&format!("{host}{path}")),
+                Some(200),
+                Some("text/html"),
+                None,
+                t,
+                true,
+                None,
+                None,
+                None,
+            );
+        };
+        for (i, h) in hosts.iter().enumerate() {
+            let t = 100.0 * (i as f64 + 1.0);
+            s.ensure_host(h, t);
+            put(&mut s, h, "/", "Example Market", front, t);
+            s.record_fetch_up(h, t);
+        }
+        let real = Some(hosts[..3].to_vec());
+        s.save_mirror_list(&hosts[0], real.clone(), 1.0);
+        s.save_mirror_list(&hosts[1], real, 1.0);
+        s.save_mirror_list(
+            &hosts[3],
+            Some(vec![hosts[0].clone(), hosts[3].clone()]),
+            1.0,
+        );
+        put(
+            &mut s,
+            &hosts[3],
+            "/login",
+            "Sign in",
+            "sign in to your wallet",
+            5.0,
+        );
+        s.compute_mirror_sets();
+        (
+            SearchServer::new(Arc::new(Mutex::new(s)), "http://127.0.0.1:8888").with_admin("tok"),
+            hosts,
+        )
+    }
+
+    #[test]
+    fn search_marks_mirror_sets_and_clones() {
+        let (srv, [a, b, c, d]) = server_with_mirror_set();
+        let api = body(&srv.route("GET", "/api/search?q=escrow+market", "", None));
+        // one result for the four front pages: the primary (c, the vouched-for
+        // address seen up most recently), its mirrors, the clone filed apart
+        assert!(api.contains("\"count\":1"), "{api}");
+        assert!(api.contains(&format!("\"host\":\"{c}\"")), "{api}");
+        assert!(
+            api.contains("\"mirror_status\":\"primary\",\"mirror_of\":null"),
+            "{api}"
+        );
+        assert!(
+            api.contains(&format!("\"mirrors\":[\"http://{b}/\",\"http://{a}/\"]")),
+            "{api}"
+        );
+        assert!(
+            api.contains(&format!("\"clones\":[\"http://{d}/\"]")),
+            "{api}"
+        );
+        let html = body(&srv.route("GET", "/search?q=escrow+market", "", None));
+        assert!(html.contains("also at 2 other addresses"));
+        assert!(html.contains("1 copy at address the site does not list"));
+        // the clone's own page carries the warning
+        let html = body(&srv.route("GET", "/search?q=wallet", "", None));
+        assert!(html.contains("possibly a phishing clone"), "{html}");
+        assert!(html.contains(&format!("/mirrors?host={c}")));
+        let api = body(&srv.route("GET", "/api/search?q=wallet", "", None));
+        assert!(api.contains(&format!(
+            "\"mirror_status\":\"clone\",\"mirror_of\":\"{c}\""
+        )));
+    }
+
+    #[test]
+    fn mirror_set_pages_and_api() {
+        let (srv, [a, _, _, d]) = server_with_mirror_set();
+        let r = srv.route(
+            "GET",
+            &format!("/api/mirrors?host={}", d.to_uppercase()),
+            "",
+            None,
+        );
+        let j = body(&r);
+        assert_eq!(r.status, 200);
+        assert!(
+            j.contains("\"declared\":true,\"pinned\":false,\"contested\":false,\"clones\":1"),
+            "{j}"
+        );
+        assert!(
+            j.contains(&format!("{{\"host\":\"{d}\",\"status\":\"clone\"")),
+            "{j}"
+        );
+        assert!(
+            j.contains("\"mirrors_txt\":{\"fetched_at\":1,\"present\":true"),
+            "{j}"
+        );
+        let html = body(&srv.route("GET", &format!("/mirrors?host={a}"), "", None));
+        assert!(html.contains("⚠ clone") && html.contains("primary"));
+        let none = body(&srv.route("GET", "/mirrors?host=x.onion", "", None));
+        assert!(none.contains("in no mirror set"));
+        let all = body(&srv.route("GET", "/api/mirror-sets?filter=clones", "", None));
+        assert!(all.starts_with("{\"total\":1,"), "{all}");
+        let contested = body(&srv.route("GET", "/api/mirror-sets?filter=contested", "", None));
+        assert_eq!(contested, "{\"total\":0,\"sets\":[]}");
+        assert_eq!(srv.route("GET", "/api/mirrors", "", None).status, 400);
+        let stats = body(&srv.route("GET", "/api/stats", "", None));
+        assert!(stats.contains("\"mirror_clones\":1") && stats.contains("\"mirror_sets\":1"));
+    }
+
+    #[test]
+    fn purging_and_pinning_a_set_need_the_token() {
+        let (srv, [a, b, c, d]) = server_with_mirror_set();
+        assert_eq!(
+            srv.route("POST", "/purge-set", &format!("host={a}"), None)
+                .status,
+            401
+        );
+        assert_eq!(
+            srv.route("POST", "/mirrors/pin", &format!("host={a}"), None)
+                .status,
+            401
+        );
+        let r = srv.route(
+            "POST",
+            "/mirrors/pin",
+            &format!("host={a}"),
+            Some("Bearer tok"),
+        );
+        assert_eq!(r.status, 200);
+        assert!(body(&r).contains("\"pinned\":true,\"set\":{"));
+        let r = srv.route(
+            "POST",
+            "/mirrors/pin",
+            &format!("host={a}&pin=0"),
+            Some("Bearer tok"),
+        );
+        assert!(body(&r).contains("\"pinned\":false"));
+        assert_eq!(
+            srv.route("POST", "/purge-set", "", Some("Bearer tok"))
+                .status,
+            400
+        );
+        let r = srv.route(
+            "POST",
+            "/purge-set",
+            &format!("host={c}"),
+            Some("Bearer tok"),
+        );
+        assert_eq!(r.status, 200);
+        let j = body(&r);
+        for h in [&a, &b, &c, &d] {
+            assert!(j.contains(&format!("\"host\":\"{h}\"")), "{j}");
+        }
+        let after = body(&srv.route("GET", "/api/search?q=escrow", "", None));
+        assert!(after.contains("\"count\":0"), "{after}");
+    }
+
+    #[test]
+    fn purging_a_clone_alone_takes_it_out_of_the_set() {
+        let (srv, [a, _, _, d]) = server_with_mirror_set();
+        let r = srv.route("POST", "/purge", &format!("host={d}"), Some("Bearer tok"));
+        assert_eq!(r.status, 200);
+        let j = body(&srv.route("GET", &format!("/api/mirrors?host={a}"), "", None));
+        assert!(j.contains("\"clones\":0") && !j.contains(&d), "{j}");
+        let s = body(&srv.route("GET", "/api/search?q=escrow+market", "", None));
+        assert!(s.contains("\"clones\":[]"), "{s}");
     }
 }

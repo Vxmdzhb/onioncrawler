@@ -26,7 +26,7 @@ use crate::extract::extract_html;
 use crate::fetcher::Fetcher;
 use crate::onion::find_onion_urls;
 use crate::robots::{parse_robots, RobotsRules};
-use crate::store::{Caps, Enqueued, HostCounter, Store, StoreOutcome};
+use crate::store::{parse_mirror_list, Caps, Enqueued, HostCounter, Store, StoreOutcome};
 use crawlcore::hash::{sha1, to_hex};
 use crawlcore::traps;
 use crawlcore::urlparse::parse_qsl;
@@ -97,6 +97,9 @@ pub struct CrawlConfig {
     pub max_robots_crawl_delay: f64,
     pub obey_meta_robots: bool,
     pub obey_x_robots_tag: bool,
+    /// Fetch each onion's `/mirrors.txt` (once a day, when its front page is
+    /// crawled) to group its addresses into a mirror set.
+    pub fetch_mirror_lists: bool,
     /// Allowed bare content-types (empty = allow all).
     pub allowed_content_types: Vec<String>,
     pub max_links_per_page: Option<usize>,
@@ -137,6 +140,7 @@ impl Default for CrawlConfig {
             max_robots_crawl_delay: 30.0,
             obey_meta_robots: true,
             obey_x_robots_tag: true,
+            fetch_mirror_lists: true,
             allowed_content_types: vec!["text/html".to_string(), "text/plain".to_string()],
             max_links_per_page: Some(500),
             dedup_content: true,
@@ -287,6 +291,67 @@ impl Crawler {
         rules
     }
 
+    /// Fetch the host's `/mirrors.txt` when its front page is crawled and the
+    /// last look is a day old, record it, and queue the front pages of the
+    /// addresses it lists. A transport failure records nothing, so the next
+    /// visit tries again; any HTTP answer that isn't a plain-text list records
+    /// that there is none.
+    async fn refresh_mirror_list(&self, cu: &CanonicalUrl, depth: i64) {
+        if !self.config.fetch_mirror_lists || cu.path != "/" || !cu.host.ends_with(".onion") {
+            return;
+        }
+        if !self
+            .store
+            .lock()
+            .expect("lock")
+            .mirror_list_due(&cu.host, now_secs())
+        {
+            return;
+        }
+        if self.config.obey_robots {
+            let rules = self.robots_for(&cu.host, &cu.scheme).await;
+            if !rules.allowed("/mirrors.txt", &self.config.user_agent) {
+                let mut s = self.store.lock().expect("lock");
+                s.save_mirror_list(&cu.host, None, now_secs());
+                return;
+            }
+        }
+        let res = self
+            .fetcher
+            .fetch(&format!("{}://{}/mirrors.txt", cu.scheme, cu.host))
+            .await;
+        if res.status == 0 {
+            return;
+        }
+        let same_host = canonicalize(&res.final_url, None, self.config.allow_v2, false)
+            .is_none_or(|f| f.host == cu.host);
+        let plain = res.content_type.is_empty() || res.content_type == "text/plain";
+        let list = if res.ok && plain && same_host {
+            parse_mirror_list(&String::from_utf8_lossy(&res.body))
+        } else {
+            None
+        };
+        let now = now_secs();
+        let mut s = self.store.lock().expect("lock");
+        s.save_mirror_list(&cu.host, list.clone(), now);
+        if depth + 1 > self.config.max_depth {
+            return;
+        }
+        for h in list.unwrap_or_default() {
+            if h == cu.host || self.host_blocked(&h) {
+                continue;
+            }
+            if let Some(c) = canonicalize(
+                &format!("{}://{h}/", cu.scheme),
+                None,
+                self.config.allow_v2,
+                false,
+            ) {
+                let _ = s.enqueue(&c, depth + 1, 0, self.config.caps(), now, false);
+            }
+        }
+    }
+
     /// Enqueue seed URLs (canonicalized + darknet-gated). Returns how many were
     /// newly admitted.
     pub fn add_seeds<I: IntoIterator<Item = String>>(&self, seeds: I) -> usize {
@@ -317,6 +382,8 @@ impl Crawler {
             if self.config.recrawl_ttl > 0.0 {
                 s.mark_recrawl_due(now, self.config.recrawl_ttl);
             }
+            // after the recrawl requeue, so standing-by mirrors' pages park again
+            s.compute_mirror_sets();
         }
 
         let workers = self.config.workers.max(1);
@@ -335,6 +402,7 @@ impl Crawler {
 
         let mut s = self.store.lock().expect("store lock");
         s.reclaim_all_leased();
+        s.compute_mirror_sets();
         let m = s.metrics();
         let g = |k: &str| *m.get(k).unwrap_or(&0);
         RunStats {
@@ -405,6 +473,9 @@ impl Crawler {
                 return;
             }
         }
+
+        // boxed: its fetch future would otherwise double this one's size
+        Box::pin(self.refresh_mirror_list(&cu, depth)).await;
 
         // fetch (no lock held across the await)
         let result = self.fetcher.fetch(&cu.url).await;

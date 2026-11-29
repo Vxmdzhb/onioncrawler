@@ -19,7 +19,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{Store, HIDDEN_STATES};
+use super::mirrors::{path_of, scheme_of};
+use super::{MirrorStatus, Store, HIDDEN_STATES};
 use crate::simhash::hamming;
 
 const TITLE_WEIGHT: f64 = 10.0;
@@ -89,9 +90,19 @@ pub struct SearchHit {
     pub lang: Option<String>,
     pub snippet: String,
     pub rank: f64,
-    /// With [`SearchOpts::collapse`]: the URLs of the same page found on other
-    /// addresses (mirrors), best-ranked first, at most [`MAX_MIRRORS`].
+    /// With [`SearchOpts::collapse`]: the URLs of the same page on other
+    /// addresses, at most [`MAX_MIRRORS`]. When the host belongs to a mirror set
+    /// the site vouches for, its other vouched-for addresses come first (the
+    /// primary, then by liveness), whether or not their copy was crawled; then
+    /// any other copies found, best-ranked first.
     pub mirrors: Vec<String>,
+    /// The host's place in its mirror set, if it is in one.
+    pub mirror_status: Option<MirrorStatus>,
+    /// The set's primary, when it isn't this host.
+    pub mirror_of: Option<String>,
+    /// With [`SearchOpts::collapse`]: copies of this page on addresses the
+    /// site's own `/mirrors.txt` doesn't vouch for (likely phishing clones).
+    pub clones: Vec<String>,
 }
 
 /// The most mirrors listed under one result.
@@ -175,8 +186,16 @@ fn contains_run(haystack: &[String], needle: &[String]) -> bool {
 }
 
 /// A doc tokenized into its two fields, kept for the duration of one query.
-/// A page of ranked groups: rank, the representative page, its mirrors.
-type Window<'a> = Vec<(f64, &'a Doc<'a>, Vec<String>)>;
+/// A ranked group: the page shown, then the other copies as (url, host).
+struct Group<'a> {
+    rank: f64,
+    doc: &'a Doc<'a>,
+    mirrors: Vec<(String, String)>,
+    clones: Vec<(String, String)>,
+}
+
+/// A page of ranked groups.
+type Window<'a> = Vec<Group<'a>>;
 
 struct Doc<'a> {
     page: &'a super::PageRow,
@@ -308,23 +327,47 @@ impl Store {
                 .into_iter()
                 .skip(opts.offset)
                 .take(opts.limit)
-                .map(|(rank, d)| (rank, d, Vec::new()))
+                .map(|(rank, doc)| Group {
+                    rank,
+                    doc,
+                    mirrors: Vec::new(),
+                    clones: Vec::new(),
+                })
                 .collect();
             (window, more)
         };
 
         let hits = window
             .into_iter()
-            .map(|(rank, d, mirrors)| SearchHit {
-                url: d.page.url.clone(),
-                title: d.page.title.clone(),
-                host: d.page.host.clone(),
-                fetched_at: d.page.fetched_at,
-                last_seen: d.page.last_seen,
-                lang: d.page.lang.clone(),
-                snippet: snippet(&d.body, &terms),
-                rank,
-                mirrors,
+            .map(|g| {
+                let d = g.doc;
+                let status = self.mirror_status(&d.page.host);
+                let mirrors = if opts.collapse {
+                    self.mirror_urls(d.page, g.mirrors)
+                } else {
+                    Vec::new()
+                };
+                SearchHit {
+                    url: d.page.url.clone(),
+                    title: d.page.title.clone(),
+                    host: d.page.host.clone(),
+                    fetched_at: d.page.fetched_at,
+                    last_seen: d.page.last_seen,
+                    lang: d.page.lang.clone(),
+                    snippet: snippet(&d.body, &terms),
+                    rank: g.rank,
+                    mirrors,
+                    mirror_status: status.map(|(st, _)| st),
+                    mirror_of: status
+                        .map(|(_, p)| p.to_string())
+                        .filter(|p| *p != d.page.host),
+                    clones: g
+                        .clones
+                        .into_iter()
+                        .map(|(u, _)| u)
+                        .take(MAX_MIRRORS)
+                        .collect(),
+                }
             })
             .collect();
         SearchResults { hits, total, more }
@@ -451,19 +494,38 @@ impl Store {
         opts: &SearchOpts,
     ) -> (Window<'a>, bool) {
         let cap = (opts.offset + opts.limit.saturating_mul(4) + 20).min(1000);
-        let mut kept: Vec<(f64, &Doc, Vec<String>)> = Vec::new();
+        let clone = |h: &str| matches!(self.mirror_status(h), Some((MirrorStatus::Clone, _)));
+        let mut kept: Vec<Group> = Vec::new();
         for (rank, d) in scored.into_iter().take(cap) {
-            match kept
-                .iter_mut()
-                .find(|(_, k, _)| same_page(k, d, opts.simhash_threshold))
-            {
-                Some((_, _, mirrors)) => {
-                    if mirrors.len() < MAX_MIRRORS {
-                        mirrors.push(d.page.url.clone());
-                    }
-                }
-                None => kept.push((rank, d, Vec::new())),
+            let found = kept.iter_mut().find(|g| {
+                same_page(g.doc, d, opts.simhash_threshold) || self.same_set_path(g.doc, d)
+            });
+            let Some(g) = found else {
+                kept.push(Group {
+                    rank,
+                    doc: d,
+                    mirrors: Vec::new(),
+                    clones: Vec::new(),
+                });
+                continue;
+            };
+            let copy = (d.page.url.clone(), d.page.host.clone());
+            if clone(&d.page.host) && !clone(&g.doc.page.host) {
+                g.clones.push(copy);
+            } else if clone(&g.doc.page.host) && !clone(&d.page.host) {
+                // the best match was a clone: show the real site's copy
+                // instead, at the clone's rank, and file the clones under it
+                g.clones
+                    .push((g.doc.page.url.clone(), g.doc.page.host.clone()));
+                let (c, m): (Vec<_>, Vec<_>) = g.mirrors.drain(..).partition(|(_, h)| clone(h));
+                g.clones.extend(c);
+                g.mirrors = m;
+                g.doc = d;
+            } else {
+                g.mirrors.push(copy);
             }
+            g.mirrors.truncate(MAX_MIRRORS);
+            g.clones.truncate(MAX_MIRRORS);
         }
         let more = kept.len() > opts.offset.saturating_add(opts.limit);
         let window = kept
@@ -472,6 +534,40 @@ impl Store {
             .take(opts.limit)
             .collect();
         (window, more)
+    }
+}
+
+impl Store {
+    /// Whether two matches are the same path on two addresses of one mirror
+    /// set.
+    fn same_set_path(&self, a: &Doc, b: &Doc) -> bool {
+        a.page.host != b.page.host
+            && path_of(&a.page.url) == path_of(&b.page.url)
+            && self
+                .mirror_set_index(&a.page.host)
+                .is_some_and(|i| self.mirror_set_index(&b.page.host) == Some(i))
+    }
+
+    /// The addresses listed under a result: the page's path on every other
+    /// address the site vouches for (when `page`'s host is one of them), then
+    /// the copies found.
+    fn mirror_urls(&self, page: &super::PageRow, found: Vec<(String, String)>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(set) = self.mirror_set(&page.host) {
+            if set.member(&page.host).is_some_and(|m| m.status.trusted()) {
+                let (scheme, path) = (scheme_of(&page.url), path_of(&page.url));
+                for m in set.trusted().filter(|m| m.host != page.host) {
+                    out.push(format!("{scheme}://{}{path}", m.host));
+                }
+            }
+        }
+        for (url, _) in found {
+            if !out.contains(&url) && url != page.url {
+                out.push(url);
+            }
+        }
+        out.truncate(MAX_MIRRORS);
+        out
     }
 }
 
@@ -503,15 +599,6 @@ fn same_page(a: &Doc, b: &Doc, threshold: u32) -> bool {
     };
     let (ta, tb) = (title(a), title(b));
     ta.chars().count() >= 4 && ta == tb && path_of(&a.page.url) == path_of(&b.page.url)
-}
-
-/// A URL without its scheme and host: `http://x.onion/a?b` → `/a?b`.
-fn path_of(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    match rest.find('/') {
-        Some(i) => &rest[i..],
-        None => "/",
-    }
 }
 
 /// Build a `<mark>`-highlighted snippet around the first body match (≈14-token

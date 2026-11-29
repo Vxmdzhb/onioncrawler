@@ -80,8 +80,13 @@ async fn run_server(listener: TcpListener, responder: fn(&str, &str) -> Option<S
             Some(b) => (200, b),
             None => (404, "<h1>404</h1>".to_string()),
         };
+        let ctype = if path.ends_with(".txt") {
+            "text/plain"
+        } else {
+            "text/html"
+        };
         let resp = format!(
-            "HTTP/1.1 {status} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let _ = stream.write_all(resp.as_bytes()).await;
@@ -288,4 +293,66 @@ fn extractor_still_reports_the_base_it_does_not_apply() {
         ex.base_href.as_deref(),
         Some(&*format!("http://{HOST2}/x/"))
     );
+}
+
+fn mirrored(host: &str, path: &str) -> Option<String> {
+    match path {
+        "/" => Some(
+            "<html><head><title>Example Market</title></head><body><p>Welcome to the \
+             Example Market. Browse vendors, read reviews and check out with escrow. \
+             Always verify the address against our mirror list.</p>\
+             <a href=\"/guide\">guide</a></body></html>"
+                .into(),
+        ),
+        "/guide" => Some(format!(
+            "<html><body><p>escrow guide on {host}</p></body></html>"
+        )),
+        "/mirrors.txt" => Some(format!(
+            "# our addresses\nhttp://{HOST1}/\nhttp://{HOST2}/\n"
+        )),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_mirror_list_brings_in_the_other_address_and_makes_a_set() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(run_server(listener, mirrored));
+
+    let (crawler, store) = direct_crawler(port, &[HOST1, HOST2], cfg());
+    crawler.add_seeds([format!("http://{HOST1}/")]);
+    crawler.run().await;
+    {
+        let s = store.lock().unwrap();
+        // HOST2 came only from HOST1's list, and was fetched; its front page
+        // is a byte-for-byte copy, so dedup kept no page for it
+        assert!(s.get_host(HOST2).is_some_and(|h| h.last_ok.is_some()));
+        assert!(s.get_page(&format!("http://{HOST2}/")).is_none());
+        let list = s.mirror_list(HOST1).expect("list fetched");
+        assert!(list.present);
+        assert_eq!(list.hosts, vec![HOST1.to_string(), HOST2.to_string()]);
+        let set = s.mirror_set(HOST2).expect("one set");
+        assert!(set.declared);
+        assert_eq!(set.trusted().count(), 2);
+    }
+    // a new page on the address standing by waits; the primary's is crawled
+    let primary = store
+        .lock()
+        .unwrap()
+        .mirror_set(HOST1)
+        .unwrap()
+        .primary()
+        .to_string();
+    let other = if primary == HOST1 { HOST2 } else { HOST1 };
+    {
+        let mut s = store.lock().unwrap();
+        for h in [primary.as_str(), other] {
+            let c = canonicalize(&format!("http://{h}/new"), None, false, false).unwrap();
+            s.enqueue(&c, 1, 0, Caps::default(), 1.0, true);
+        }
+        let by = s.frontier_by_status();
+        assert_eq!(by.get(crate::store::STATUS_MIRROR).copied(), Some(1));
+        assert_eq!(s.pending_summary(1e12).0, 1);
+    }
 }

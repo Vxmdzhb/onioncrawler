@@ -145,6 +145,7 @@ struct CrawlArgs {
     max_pages_per_host: i64,
     max_total_pages: usize,
     no_robots: bool,
+    no_mirror_lists: bool,
     blocklists: Blocklists,
     verbose: bool,
 }
@@ -481,6 +482,7 @@ fn parse_crawl(toks: &[String]) -> Result<CrawlArgs, CliError> {
         max_pages_per_host: DEFAULT_MAX_PAGES_PER_HOST,
         max_total_pages: DEFAULT_MAX_TOTAL_PAGES,
         no_robots: false,
+        no_mirror_lists: false,
         blocklists: Blocklists::default(),
         verbose: false,
     };
@@ -571,6 +573,7 @@ fn parse_crawl(toks: &[String]) -> Result<CrawlArgs, CliError> {
                     parse_usize(need(toks, i, "--max-total-pages")?, "--max-total-pages")?;
             }
             "--no-robots" => a.no_robots = true,
+            "--no-mirror-lists" => a.no_mirror_lists = true,
             "-v" | "--verbose" => a.verbose = true,
             s if s.starts_with('-') => return Err(unknown_option(s, "crawl")),
             other => return Err(unexpected_arg(other, "crawl")),
@@ -620,6 +623,20 @@ fn parse_search(toks: &[String]) -> Result<SearchArgs, CliError> {
             "--admin-token" => {
                 i += 1;
                 a.admin_token = Some(need(toks, i, "--admin-token")?.to_string());
+            }
+            "--admin-token-file" => {
+                i += 1;
+                let path = need(toks, i, "--admin-token-file")?;
+                let token = std::fs::read_to_string(path).map_err(|e| {
+                    CliError::Usage(format!("error: cannot read --admin-token-file {path}: {e}"))
+                })?;
+                let token = token.trim().to_string();
+                if token.is_empty() {
+                    return Err(CliError::Usage(format!(
+                        "error: --admin-token-file {path} is empty"
+                    )));
+                }
+                a.admin_token = Some(token);
             }
             "--allow-public-submit" => a.allow_public_submit = true,
             "--base-url" => {
@@ -1081,6 +1098,7 @@ fn build_config(a: &CrawlArgs) -> CrawlConfig {
         allow_v2: a.allow_v2,
         allow_i2p: a.enable_i2p,
         obey_robots: !a.no_robots,
+        fetch_mirror_lists: !a.no_mirror_lists,
         crawl_delay: a.crawl_delay.max(0.0),
         workers: a.workers.max(1),
         ..CrawlConfig::default()
@@ -1720,11 +1738,13 @@ fn run_cluster(a: &ClusterArgs) -> ExitCode {
         }
     };
     let n = store.cluster_mirrors(a.threshold, a.max_pages);
+    // the clusters are one of the things mirror sets are made of
+    let sets = store.compute_mirror_sets();
     if let Err(msg) = write_store(&store, &a.db) {
         eprintln!("{msg}");
         return ExitCode::from(1);
     }
-    println!("[cluster] {n} mirror cluster(s) found");
+    println!("[cluster] {n} mirror cluster(s) found, {sets} mirror set(s)");
     ExitCode::from(0)
 }
 
@@ -1812,6 +1832,8 @@ options:
   --max-pages-per-host N     per-host page budget, 0=unlimited (default: {DEFAULT_MAX_PAGES_PER_HOST})
   --max-total-pages N        whole-index page cap, 0=unlimited (default: {DEFAULT_MAX_TOTAL_PAGES})
   --no-robots                do not fetch/honour robots.txt (impolite)
+  --no-mirror-lists          do not fetch /mirrors.txt (no mirror sets from
+                             declarations; same front pages still group)
   --blocklist-hosts FILE     host blocklist (default: blocklist_hosts.txt)
   --blocklist-keywords FILE  keyword blocklist (default: blocklist_keywords.txt)
   --blocklist-media FILE     hex sha256 media blocklist (default: blocklist_media.txt)
@@ -1835,8 +1857,11 @@ options:
   --host HOST                bind address (default: 127.0.0.1)
   --port PORT                bind port (default: 8802)
   --enable-i2p               accept .i2p host filters/submissions
-  --admin-token TOKEN        Bearer token gating POST /add, /purge, /recrawl
+  --admin-token TOKEN        Bearer token gating POST /add, /purge, /purge-set,
+                             /mirrors/pin, /recrawl
                              (unset => the write endpoints answer 403)
+  --admin-token-file PATH    the same token, read from a file (kept out of the
+                             process list)
   --allow-public-submit      allow POST /add without auth (off by default)
   --base-url URL             OpenSearch base URL (default: http://<host>:<port>)
   --read-rate N              GETs/s per client (default: 20)
@@ -2780,5 +2805,36 @@ not-a-url\n{b}\n",
         );
         std::fs::remove_file(&out).ok();
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn admin_token_file_and_no_mirror_lists() {
+        let dir = std::env::temp_dir().join(format!("oc-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok = dir.join("token");
+        std::fs::write(&tok, "s3cret\n").unwrap();
+        let t = tok.to_string_lossy().to_string();
+        match parse_args(&argv(&["search", "--admin-token-file", &t])) {
+            Ok(Command::Search(a)) => assert_eq!(a.admin_token.as_deref(), Some("s3cret")),
+            other => panic!("{other:?}"),
+        }
+        std::fs::write(&tok, " \n").unwrap();
+        assert!(matches!(
+            parse_args(&argv(&["search", "--admin-token-file", &t])),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["search", "--admin-token-file", "/nonexistent/x"])),
+            Err(CliError::Usage(_))
+        ));
+        match parse_args(&argv(&["crawl", "--no-mirror-lists"])) {
+            Ok(Command::Crawl(a)) => assert!(!build_config(&a).fetch_mirror_lists),
+            other => panic!("{other:?}"),
+        }
+        match parse_args(&argv(&["crawl"])) {
+            Ok(Command::Crawl(a)) => assert!(build_config(&a).fetch_mirror_lists),
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -27,8 +27,14 @@ use crawlcore::budget::Budget;
 use crawlcore::scheduler::backoff_interval;
 
 mod codec;
+mod mirrors;
 mod search;
 use codec::{Reader, Writer};
+
+pub use mirrors::{
+    parse_mirror_list, MirrorList, MirrorMember, MirrorSet, MirrorStatus, MIRRORS_TXT_MAX_HOSTS,
+    MIRROR_LIST_TTL, STATUS_MIRROR,
+};
 
 pub use search::{
     Facets, SearchHit, SearchOpts, SearchResults, MAX_QUERY_PHRASES, MAX_QUERY_TERMS,
@@ -276,6 +282,14 @@ pub struct Store {
     link_edges: HashMap<(String, String), i64>,
     uptime: Vec<UptimeRow>,
     trap_log: Vec<TrapRow>,
+    /// Each host's last fetched `/mirrors.txt`.
+    mirror_lists: HashMap<String, mirrors::MirrorList>,
+    /// Hosts whose front page was an exact copy of a page on another host.
+    root_dups: HashMap<String, String>,
+    /// Hosts an operator pinned as the root of their mirror set.
+    mirror_pins: std::collections::BTreeSet<String>,
+    /// Derived from the above and the pages; rebuilt, never saved.
+    mirror_index: mirrors::MirrorIndex,
 }
 
 impl Store {
@@ -513,6 +527,12 @@ impl Store {
             }
         }
 
+        // a vouched-for mirror standing by: only its front page is crawled
+        let status = if canon.path != "/" && self.mirror_parked(host) {
+            STATUS_MIRROR
+        } else {
+            "queued"
+        };
         let id = self.next_frontier_id;
         self.next_frontier_id += 1;
         self.frontier.insert(
@@ -522,7 +542,7 @@ impl Store {
                 url: url.clone(),
                 host: host.clone(),
                 depth,
-                status: "queued".to_string(),
+                status: status.to_string(),
                 priority,
                 template: Some(template.clone()),
                 skeleton: Some(skeleton.clone()),
@@ -805,6 +825,10 @@ impl Store {
                 if !ch.is_empty() && self.seen_hashes.contains_key(ch) {
                     if let Some(h) = self.hosts.get_mut(host) {
                         h.dup_count += 1;
+                    }
+                    if mirrors::path_of(url) == "/" {
+                        let original = self.seen_hashes[ch].host.clone();
+                        self.record_root_dup(host, &original);
                     }
                     return StoreOutcome::Duplicate;
                 }
@@ -1286,7 +1310,9 @@ impl Store {
 }
 
 /// Snapshot format version. Bump on any breaking change to the field layout.
-const SNAPSHOT_VERSION: u8 = 1;
+/// Version 2 appended the mirror lists, front-page duplicates and pins; version 1
+/// blobs still restore, without them.
+const SNAPSHOT_VERSION: u8 = 2;
 
 /// Bytes one `Writer::len` prefix occupies (a `u64`).
 const LEN_BYTES: usize = 8;
@@ -1454,6 +1480,32 @@ impl Store {
             w.str(&t.reason);
         }
 
+        let mut lists: Vec<(&String, &mirrors::MirrorList)> = self.mirror_lists.iter().collect();
+        lists.sort_by(|a, b| a.0.cmp(b.0));
+        w.len(lists.len());
+        for (host, l) in lists {
+            w.str(host);
+            w.f64(l.fetched_at);
+            w.bool(l.present);
+            w.len(l.hosts.len());
+            for h in &l.hosts {
+                w.str(h);
+            }
+        }
+
+        let mut dups: Vec<(&String, &String)> = self.root_dups.iter().collect();
+        dups.sort();
+        w.len(dups.len());
+        for (host, original) in dups {
+            w.str(host);
+            w.str(original);
+        }
+
+        w.len(self.mirror_pins.len());
+        for host in &self.mirror_pins {
+            w.str(host);
+        }
+
         w.into_bytes()
     }
 
@@ -1462,7 +1514,8 @@ impl Store {
     #[must_use]
     pub fn restore(blob: &[u8]) -> Option<Store> {
         let mut r = Reader::new(blob);
-        if r.u8()? != SNAPSHOT_VERSION {
+        let version = r.u8()?;
+        if version != 1 && version != SNAPSHOT_VERSION {
             return None;
         }
         let mut s = Store {
@@ -1632,6 +1685,42 @@ impl Store {
             });
         }
 
+        if version >= 2 {
+            let n = r.len()?;
+            for _ in 0..n {
+                let host = r.str()?;
+                let fetched_at = r.f64()?;
+                let present = r.bool()?;
+                let m = r.len()?;
+                if !fits_remaining(&r, m, LEN_BYTES) {
+                    return None;
+                }
+                let mut hosts = Vec::with_capacity(m);
+                for _ in 0..m {
+                    hosts.push(r.str()?);
+                }
+                s.mirror_lists.insert(
+                    host,
+                    mirrors::MirrorList {
+                        fetched_at,
+                        present,
+                        hosts,
+                    },
+                );
+            }
+            let n = r.len()?;
+            for _ in 0..n {
+                let host = r.str()?;
+                let original = r.str()?;
+                s.root_dups.insert(host, original);
+            }
+            let n = r.len()?;
+            for _ in 0..n {
+                s.mirror_pins.insert(r.str()?);
+            }
+        }
+
+        s.rebuild_mirror_index();
         Some(s)
     }
 }
