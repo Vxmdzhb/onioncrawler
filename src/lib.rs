@@ -42,6 +42,7 @@ pub mod crawler;
 pub mod fetcher;
 pub mod http;
 pub mod i2p;
+pub mod inbox;
 pub mod lang;
 // This process's request counters (uptime, requests, statuses, errors) and the
 // route->action classifier that bounds their label cardinality. Stdlib-only, so

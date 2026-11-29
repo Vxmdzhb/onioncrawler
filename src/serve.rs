@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::abuse::AbuseFilter;
+use crate::inbox::{AppendError, Inbox};
 use crate::lang::known_languages;
 use crate::onion::normalize_host;
 use crate::ratelimit::TokenBucket;
@@ -209,6 +210,14 @@ impl RateClass {
             _ => RateClass::Read,
         }
     }
+}
+
+/// What a write found when it went for the store's writer lease.
+enum Write<T> {
+    /// It held the lease and made its change.
+    Done(T, Commit),
+    /// Another process (a running crawl) holds the lease.
+    Busy,
 }
 
 /// What a write endpoint's mutation did to durable storage.
@@ -820,28 +829,80 @@ impl SearchServer {
     }
 
     fn mutate<T>(&self, change: impl FnOnce(&mut Store) -> (T, bool)) -> Result<(T, Commit), Resp> {
+        match self.mutate_or_busy(change)? {
+            Write::Done(value, commit) => Ok((value, commit)),
+            Write::Busy => Err(Resp::json(
+                503,
+                "{\"error\":\"store writer unavailable; retry\"}".into(),
+            )),
+        }
+    }
+
+    /// [`mutate`](Self::mutate), but report a lease held by another process as
+    /// [`Write::Busy`] rather than an error, for `/add` to queue in the inbox.
+    ///
+    /// Holding the lease, it first takes in the seeds waiting in the inbox, so
+    /// whichever writer comes next — this server or a crawl — delivers them.
+    fn mutate_or_busy<T>(
+        &self,
+        change: impl FnOnce(&mut Store) -> (T, bool),
+    ) -> Result<Write<T>, Resp> {
+        let unavailable = || {
+            Resp::json(
+                503,
+                "{\"error\":\"store writer unavailable; retry\"}".into(),
+            )
+        };
+        // The store mutex first, then the lease: two requests of this process
+        // must not race each other for the lease and see each other as busy.
         let mut current = self.store.lock().expect("store lock");
-        let _lease = self
-            .config
-            .store_path
-            .as_ref()
-            .map(crawlcore::storefile::WriterLease::acquire)
-            .transpose()
-            .map_err(|_| {
-                Resp::json(
-                    503,
-                    "{\"error\":\"store writer unavailable; retry\"}".into(),
-                )
-            })?;
+        let _lease = match self.config.store_path.as_ref() {
+            None => None,
+            Some(path) => match crawlcore::storefile::WriterLease::acquire(path) {
+                Ok(lease) => Some(lease),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(Write::Busy),
+                Err(_) => return Err(unavailable()),
+            },
+        };
         self.refresh(&mut current)
             .map_err(|_| Resp::json(503, "{\"error\":\"published store unavailable\"}".into()))?;
         let mut staged = current.clone();
+        let delivered = self.take_inbox(&mut staged);
         let (value, changed) = change(&mut staged);
-        let commit = self.commit(&staged, changed);
+        let commit = self.commit(&staged, changed || delivered);
         if !matches!(commit, Commit::Failed(_)) {
             *current = staged;
         }
-        Ok((value, commit))
+        Ok(Write::Done(value, commit))
+    }
+
+    /// Put the inbox's seeds into `store`, each held to the caps it was
+    /// submitted under. Returns whether any was newly queued. The caller holds
+    /// the writer lease.
+    fn take_inbox(&self, store: &mut Store) -> bool {
+        let Some(path) = self.config.store_path.as_ref() else {
+            return false;
+        };
+        let Ok(queued) = Inbox::for_store(path).drain() else {
+            return false;
+        };
+        let now = now_secs();
+        let mut added = 0;
+        for q in queued {
+            let caps = (!q.trusted).then_some(self.config.submit_caps);
+            added += submit_many(
+                store,
+                self.abuse.as_deref(),
+                [q.url],
+                self.config.allow_v2,
+                caps,
+                None,
+                self.config.allow_i2p,
+                now,
+            )
+            .ok;
+        }
+        added > 0
     }
 
     fn admin_enabled(&self) -> bool {
@@ -1307,10 +1368,13 @@ offline. Text only; no scripts or media.</p>\
     /// `allow_public_submit`; otherwise admin-only. URLs come from repeated
     /// `url=` fields and/or a newline-separated `urls=` blob (form body + query).
     fn do_add(&self, params: &[(String, String)], body: &str, auth: Option<&str>) -> Resp {
-        let public = self.config.allow_public_submit;
-        if !public && !self.admin_ok(auth) {
+        // The admin token makes a submission trusted (no caps) even where
+        // public submission is on; without it, public submission must be on.
+        let trusted = self.admin_ok(auth);
+        if !trusted && !self.config.allow_public_submit {
             return self.auth_error();
         }
+        let public = !trusted;
         let form = parse_qsl(body, true);
         let mut urls: Vec<String> = Vec::new();
         for (k, v) in form.iter().chain(params.iter()) {
@@ -1333,8 +1397,8 @@ offline. Text only; no scripts or media.</p>\
             (None, None)
         };
         let now = now_secs();
-        let (summary, commit) = match self.mutate(|store| {
-            let summary = submit_many(
+        let submit = |store: &mut Store, urls: Vec<String>| {
+            submit_many(
                 store,
                 self.abuse.as_deref(),
                 urls,
@@ -1343,20 +1407,71 @@ offline. Text only; no scripts or media.</p>\
                 max_urls,
                 self.config.allow_i2p,
                 now,
-            );
+            )
+        };
+        let pending = urls.clone();
+        match self.mutate_or_busy(|store| {
+            let summary = submit(store, urls);
             // A submission that enqueued nothing (all dup / not-onion / capped)
             // changed no state — an unauthenticated caller must not be able to
             // make us fsync the whole index by POSTing the same URL forever.
             let changed = summary.ok > 0;
             (summary, changed)
         }) {
-            Ok(value) => value,
-            Err(response) => return response,
+            Ok(Write::Done(summary, commit)) => Resp::json(
+                commit.status(),
+                summary_json(&summary, &commit.json_fields()),
+            ),
+            Ok(Write::Busy) => self.add_to_inbox(pending, trusted, submit),
+            Err(response) => response,
+        }
+    }
+
+    /// `/add` while a crawl holds the store: check the seeds against the
+    /// published store (so the answer still says duplicate, blocked, capped),
+    /// and queue the ones it would take in the inbox, for the crawl to take in
+    /// as it runs. Answers 202, with `"queued_for_crawl":true`.
+    fn add_to_inbox(
+        &self,
+        urls: Vec<String>,
+        trusted: bool,
+        submit: impl FnOnce(&mut Store, Vec<String>) -> SubmitSummary,
+    ) -> Resp {
+        let Some(path) = self.config.store_path.as_ref() else {
+            return Resp::json(
+                503,
+                "{\"error\":\"store writer unavailable; retry\"}".into(),
+            );
         };
-        Resp::json(
-            commit.status(),
-            summary_json(&summary, &commit.json_fields()),
-        )
+        let summary = {
+            let mut current = self.store.lock().expect("store lock");
+            if self.refresh(&mut current).is_err() {
+                return Resp::json(503, "{\"error\":\"published store unavailable\"}".into());
+            }
+            let mut scratch = current.clone();
+            submit(&mut scratch, urls)
+        };
+        let accepted: Vec<String> = summary
+            .results
+            .iter()
+            .filter(|r| r.status == crate::submit::SubmitStatus::Ok)
+            .filter_map(|r| r.url.clone())
+            .collect();
+        match Inbox::for_store(path).append(trusted, &accepted) {
+            Ok(()) => Resp::json(
+                202,
+                summary_json(&summary, ",\"persisted\":false,\"queued_for_crawl\":true"),
+            ),
+            Err(AppendError::Full) => Resp::json(
+                503,
+                "{\"error\":\"the seed queue is full until the crawl takes it in; retry later\"}"
+                    .into(),
+            ),
+            Err(AppendError::Io(e)) => Resp::json(
+                500,
+                format!("{{\"error\":\"{}\"}}", json_str(&e.to_string())),
+            ),
+        }
     }
 
     /// `POST /purge` — admin: block host(s), delete their indexed pages, and
@@ -2763,22 +2878,100 @@ placeholder='search indexed .onion pages' autofocus>\
                 .get("queued"),
             Some(&2)
         );
+        // Another writer (a crawl) holds the store: the seed waits in the inbox.
         let lease = crawlcore::storefile::WriterLease::acquire(&path).unwrap();
         assert_eq!(
             second
                 .route("POST", "/add", &url("three"), Some("Bearer tok"))
                 .status,
-            503
+            202
         );
         drop(lease);
         crawlcore::atomicfile::write_atomic(&path, b"corrupt").unwrap();
         assert_eq!(first.route("GET", "/api/stats", "", None).status, 503);
         assert_eq!(
             second
-                .route("POST", "/add", &url("three"), Some("Bearer tok"))
+                .route("POST", "/add", &url("four"), Some("Bearer tok"))
                 .status,
             503
         );
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(Inbox::for_store(&path).path());
+    }
+
+    fn onion(c: char, path: &str) -> String {
+        format!("http://{}.onion/{path}", c.to_string().repeat(56))
+    }
+
+    #[test]
+    fn add_queues_in_the_inbox_while_a_crawl_holds_the_store() {
+        let path = tmp_db("inbox", line!());
+        let make = || {
+            let cfg = ServeConfig {
+                allow_public_submit: true,
+                rate_limits: RateLimits::unlimited(),
+                ..ServeConfig::default()
+            };
+            SearchServer::new(Arc::new(Mutex::new(Store::new())), "")
+                .with_config(cfg)
+                .with_store_path(path.to_str().unwrap())
+        };
+        let srv = make();
+        let add = |u: &str| srv.route("POST", "/add", &format!("url={u}"), None);
+        assert_eq!(add(&onion('a', "")).status, 200);
+
+        let crawl = crawlcore::storefile::WriterLease::acquire(&path).unwrap();
+        let r = add(&onion('b', ""));
+        assert_eq!(r.status, 202, "{}", body(&r));
+        assert!(body(&r).contains("\"ok\":1") && body(&r).contains("\"queued_for_crawl\":true"));
+        // Still checked against the published store: a known seed is a dup and
+        // is not queued again.
+        let dup = add(&onion('a', ""));
+        assert_eq!(dup.status, 202);
+        assert!(body(&dup).contains("\"ok\":0") && body(&dup).contains("\"dup\":1"));
+        let inbox = Inbox::for_store(&path);
+        assert!(std::fs::read_to_string(inbox.path())
+            .unwrap()
+            .contains(&onion('b', "")));
+        assert_eq!(
+            std::fs::read_to_string(inbox.path())
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        drop(crawl);
+
+        // The next writer takes the inbox in: here, the next /add.
+        assert_eq!(add(&onion('c', "")).status, 200);
+        assert_eq!(reload(&path).frontier_by_status().get("queued"), Some(&3));
+        assert_eq!(inbox.pending_bytes(), 0);
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(inbox.path());
+    }
+
+    #[test]
+    fn a_full_inbox_is_refused_not_grown() {
+        let path = tmp_db("inbox-full", line!());
+        let cfg = ServeConfig {
+            allow_public_submit: true,
+            rate_limits: RateLimits::unlimited(),
+            ..ServeConfig::default()
+        };
+        let srv = SearchServer::new(Arc::new(Mutex::new(Store::new())), "")
+            .with_config(cfg)
+            .with_store_path(path.to_str().unwrap());
+        let inbox = Inbox::for_store(&path);
+        std::fs::write(
+            inbox.path(),
+            vec![b'x'; crate::inbox::MAX_INBOX_BYTES as usize],
+        )
+        .unwrap();
+        let _crawl = crawlcore::storefile::WriterLease::acquire(&path).unwrap();
+        let r = srv.route("POST", "/add", &format!("url={}", onion('d', "")), None);
+        assert_eq!(r.status, 503);
+        assert!(body(&r).contains("queue is full"));
+        let _ = std::fs::remove_file(inbox.path());
+        let _ = std::fs::remove_file(&path);
     }
 }

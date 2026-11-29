@@ -58,6 +58,7 @@ use crate::abuse::{load_abuse_filter, AbuseFilter};
 use crate::canonical::canonicalize;
 use crate::crawler::{CrawlConfig, Crawler};
 use crate::fetcher::Fetcher;
+use crate::inbox::Inbox;
 use crate::serve::{json_str, serve, RateLimits, SearchServer, ServeConfig};
 use crate::store::{Caps, Enqueued, Reseed, Store};
 use crate::submit::submit_many;
@@ -78,6 +79,10 @@ const DEFAULT_MAX_TOTAL_PAGES: usize = 10_000;
 const DEFAULT_RECRAWL_TTL: f64 = 7.0 * 24.0 * 3600.0;
 /// Scan window for the O(n²) SimHash clustering pass (`cluster --max-pages`).
 const DEFAULT_CLUSTER_MAX_PAGES: usize = 20_000;
+/// `crawl --checkpoint`: save the store every five minutes during a run.
+const DEFAULT_CHECKPOINT: f64 = 300.0;
+/// How often a running crawl looks for seeds in the inbox.
+const INBOX_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // Parsed command surface
@@ -129,6 +134,9 @@ struct CrawlArgs {
     tor_port: u16,
     direct_map: Vec<String>,
     submission_ttl: f64,
+    /// Seconds between checkpoints of the store during a crawl; 0 = only at
+    /// the end.
+    checkpoint: f64,
     enable_i2p: bool,
     allow_v2: bool,
     workers: usize,
@@ -464,6 +472,7 @@ fn parse_crawl(toks: &[String]) -> Result<CrawlArgs, CliError> {
         tor_port: 9050,
         direct_map: Vec::new(),
         submission_ttl: 0.0,
+        checkpoint: DEFAULT_CHECKPOINT,
         enable_i2p: false,
         allow_v2: false,
         workers: DEFAULT_WORKERS,
@@ -530,6 +539,10 @@ fn parse_crawl(toks: &[String]) -> Result<CrawlArgs, CliError> {
                 i += 1;
                 a.submission_ttl =
                     parse_f64(need(toks, i, "--submission-ttl")?, "--submission-ttl")?;
+            }
+            "--checkpoint" => {
+                i += 1;
+                a.checkpoint = parse_f64(need(toks, i, "--checkpoint")?, "--checkpoint")?;
             }
             "--enable-i2p" => a.enable_i2p = true,
             "--allow-v2" => a.allow_v2 = true,
@@ -1289,13 +1302,67 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
         eprintln!("[crawl] fetcher: {} seeds: {}", a.fetcher, seeds.len());
     }
 
+    let abuse = Arc::new(abuse);
     let store = Arc::new(Mutex::new(store));
-    let crawler = Crawler::new(store.clone(), Arc::new(fetcher), cfg).with_abuse(Arc::new(abuse));
+    let crawler = Crawler::new(store.clone(), Arc::new(fetcher), cfg).with_abuse(abuse.clone());
     let added = crawler.add_seeds(seeds);
     println!("[crawl] seeded {added} url(s); db={}", a.db);
 
+    // Seeds that `search` queued while another writer held the store (see
+    // crate::inbox): taken in now, then every few seconds while the crawl
+    // runs, so a seed submitted mid-crawl is crawled in this run. The same
+    // loop saves the store every `--checkpoint` seconds, so the search
+    // server shows what has been crawled so far instead of waiting for the
+    // end of a run that may take hours.
+    let inbox = Inbox::for_store(&a.db);
+    let inbox_end = inbox.clone();
+    let queued = take_inbox(&store, &inbox, &abuse, a.allow_v2, a.enable_i2p);
+    if queued > 0 {
+        println!(
+            "[crawl] took {queued} queued seed(s) from {}",
+            inbox.path().display()
+        );
+    }
+    let background = {
+        let (store, abuse, db) = (store.clone(), abuse.clone(), a.db.clone());
+        let (allow_v2, allow_i2p) = (a.allow_v2, a.enable_i2p);
+        let every = (a.checkpoint > 0.0).then(|| std::time::Duration::from_secs_f64(a.checkpoint));
+        tokio::spawn(async move {
+            let mut last_save = Instant::now();
+            loop {
+                tokio::time::sleep(INBOX_POLL).await;
+                let n = take_inbox(&store, &inbox, &abuse, allow_v2, allow_i2p);
+                if n > 0 {
+                    println!("[crawl] took {n} queued seed(s) from the inbox");
+                }
+                if every.is_some_and(|e| last_save.elapsed() >= e) {
+                    let guard = store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match write_store(&guard, &db) {
+                        Ok(_) => println!("[crawl] checkpoint: {} pages", guard.page_count()),
+                        Err(msg) => eprintln!("[crawl] checkpoint failed: {msg}"),
+                    }
+                    last_save = Instant::now();
+                }
+            }
+        })
+    };
+
     let t0 = Instant::now();
-    let stats = crawler.run().await;
+    let mut stats = crawler.run().await;
+    // Seeds that arrived after the frontier drained: crawl them too before
+    // giving the lease back, rather than leaving them for the next run.
+    loop {
+        let n = take_inbox(&store, &inbox_end, &abuse, a.allow_v2, a.enable_i2p);
+        if n == 0 {
+            break;
+        }
+        println!("[crawl] took {n} queued seed(s) from the inbox");
+        stats = crawler.run().await;
+    }
+    background.abort();
+    let _ = background.await;
     let dt = t0.elapsed().as_secs_f64();
 
     let guard = store
@@ -1312,6 +1379,50 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
         guard.trapped_hosts().len()
     );
     ExitCode::from(0)
+}
+
+/// Put the inbox's seeds into the crawl's store, a public one held to the
+/// caps `search` applies to public submissions. Returns how many were newly
+/// queued. The crawl holds the writer lease.
+fn take_inbox(
+    store: &Mutex<Store>,
+    inbox: &Inbox,
+    abuse: &AbuseFilter,
+    allow_v2: bool,
+    allow_i2p: bool,
+) -> usize {
+    let queued = match inbox.drain() {
+        Ok(q) => q,
+        Err(e) => {
+            eprintln!("[crawl] cannot read {}: {e}", inbox.path().display());
+            return 0;
+        }
+    };
+    if queued.is_empty() {
+        return 0;
+    }
+    let public = ServeConfig::default().submit_caps;
+    let now = now_secs();
+    let mut s = store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    queued
+        .into_iter()
+        .map(|q| {
+            let caps = (!q.trusted).then_some(public);
+            submit_many(
+                &mut s,
+                Some(abuse),
+                [q.url],
+                allow_v2,
+                caps,
+                None,
+                allow_i2p,
+                now,
+            )
+            .ok
+        })
+        .sum()
 }
 
 /// `search` — the port of the Python `cmd_search`.
@@ -1690,6 +1801,9 @@ options:
   --direct-map HOST=IP:PORT  TEST ONLY loopback mapping (repeatable)
   --submission-ttl SECONDS   expire never-crawled queued seeds older than this
                              at the start of the run; 0=off (default: 0)
+  --checkpoint SECONDS       save the store this often during the run, so the
+                             search server shows the pages crawled so far;
+                             0=only at the end (default: {DEFAULT_CHECKPOINT})
   --enable-i2p               admit .i2p hosts (darknet-only; off by default)
   --allow-v2                 admit deprecated v2 .onion hosts
   --workers N                crawl workers (default: {DEFAULT_WORKERS})
