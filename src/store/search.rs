@@ -89,13 +89,22 @@ pub struct SearchHit {
     pub lang: Option<String>,
     pub snippet: String,
     pub rank: f64,
+    /// With [`SearchOpts::collapse`]: the URLs of the same page found on other
+    /// addresses (mirrors), best-ranked first, at most [`MAX_MIRRORS`].
+    pub mirrors: Vec<String>,
 }
+
+/// The most mirrors listed under one result.
+pub const MAX_MIRRORS: usize = 50;
 
 /// A ranked page window plus the raw match total (before collapse).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchResults {
     pub hits: Vec<SearchHit>,
     pub total: usize,
+    /// Whether a next page has results. Not the same as `offset + limit <
+    /// total` once mirrors are grouped: ten matches may be one result.
+    pub more: bool,
 }
 
 /// Facet counts for a query: the overall match total plus the top hosts and
@@ -166,6 +175,9 @@ fn contains_run(haystack: &[String], needle: &[String]) -> bool {
 }
 
 /// A doc tokenized into its two fields, kept for the duration of one query.
+/// A page of ranked groups: rank, the representative page, its mirrors.
+type Window<'a> = Vec<(f64, &'a Doc<'a>, Vec<String>)>;
+
 struct Doc<'a> {
     page: &'a super::PageRow,
     title: Vec<String>,
@@ -189,6 +201,7 @@ impl Store {
             return SearchResults {
                 hits: Vec::new(),
                 total: 0,
+                more: false,
             };
         }
         let mut seen = HashSet::new();
@@ -212,6 +225,7 @@ impl Store {
             return SearchResults {
                 hits: Vec::new(),
                 total: 0,
+                more: false,
             };
         }
 
@@ -240,6 +254,7 @@ impl Store {
             return SearchResults {
                 hits: Vec::new(),
                 total: 0,
+                more: false,
             };
         }
 
@@ -285,19 +300,22 @@ impl Store {
                 .then_with(|| b.1.page.id.cmp(&a.1.page.id))
         });
 
-        let window: Vec<(f64, &Doc)> = if opts.collapse {
+        let (window, more): (Window, bool) = if opts.collapse {
             self.collapse(scored, opts)
         } else {
-            scored
+            let more = opts.offset.saturating_add(opts.limit) < scored.len();
+            let window = scored
                 .into_iter()
                 .skip(opts.offset)
                 .take(opts.limit)
-                .collect()
+                .map(|(rank, d)| (rank, d, Vec::new()))
+                .collect();
+            (window, more)
         };
 
         let hits = window
             .into_iter()
-            .map(|(rank, d)| SearchHit {
+            .map(|(rank, d, mirrors)| SearchHit {
                 url: d.page.url.clone(),
                 title: d.page.title.clone(),
                 host: d.page.host.clone(),
@@ -306,9 +324,10 @@ impl Store {
                 lang: d.page.lang.clone(),
                 snippet: snippet(&d.body, &terms),
                 rank,
+                mirrors,
             })
             .collect();
-        SearchResults { hits, total }
+        SearchResults { hits, total, more }
     }
 
     /// Facet counts for a query: total matches + the top `top` hosts and
@@ -420,38 +439,78 @@ impl Store {
         rank
     }
 
-    /// Collapse near-duplicates in rank order, keeping the best representative of
-    /// each cluster, then apply offset/limit — mirroring the Python collapse path.
+    /// Group near-duplicates in rank order: the best-ranked page of each group
+    /// is the result, and the others are listed under it as its mirrors. Then
+    /// apply offset/limit to the groups.
+    ///
+    /// Onion operators often publish one site under many addresses, so without
+    /// this one query returns the same page ten times, once per address.
     fn collapse<'a>(
         &self,
         scored: Vec<(f64, &'a Doc<'a>)>,
         opts: &SearchOpts,
-    ) -> Vec<(f64, &'a Doc<'a>)> {
+    ) -> (Window<'a>, bool) {
         let cap = (opts.offset + opts.limit.saturating_mul(4) + 20).min(1000);
-        let mut kept: Vec<(f64, &Doc)> = Vec::new();
-        let mut kept_sig: Vec<(Option<i64>, Option<i64>)> = Vec::new();
+        let mut kept: Vec<(f64, &Doc, Vec<String>)> = Vec::new();
         for (rank, d) in scored.into_iter().take(cap) {
-            let cid = d.page.cluster_id;
-            let sh = d.page.simhash;
-            let dup = kept_sig.iter().any(|(kc, ksh)| {
-                (cid.is_some() && *kc == cid)
-                    || match (sh, ksh) {
-                        (Some(a), Some(b)) if a != 0 && *b != 0 => {
-                            hamming(a as u64, *b as u64) <= opts.simhash_threshold
-                        }
-                        _ => false,
+            match kept
+                .iter_mut()
+                .find(|(_, k, _)| same_page(k, d, opts.simhash_threshold))
+            {
+                Some((_, _, mirrors)) => {
+                    if mirrors.len() < MAX_MIRRORS {
+                        mirrors.push(d.page.url.clone());
                     }
-            });
-            if dup {
-                continue;
+                }
+                None => kept.push((rank, d, Vec::new())),
             }
-            kept_sig.push((cid, sh));
-            kept.push((rank, d));
         }
-        kept.into_iter()
+        let more = kept.len() > opts.offset.saturating_add(opts.limit);
+        let window = kept
+            .into_iter()
             .skip(opts.offset)
             .take(opts.limit)
-            .collect()
+            .collect();
+        (window, more)
+    }
+}
+
+/// Whether two matches are the same page: the same dedup cluster, near-identical
+/// text (simhash within `threshold` bits), or the same title at the same path
+/// on another address. The last catches mirrors whose text differs a little,
+/// typically because every page links to its own address.
+fn same_page(a: &Doc, b: &Doc, threshold: u32) -> bool {
+    if a.page.cluster_id.is_some() && a.page.cluster_id == b.page.cluster_id {
+        return true;
+    }
+    if let (Some(x), Some(y)) = (a.page.simhash, b.page.simhash) {
+        if x != 0 && y != 0 && hamming(x as u64, y as u64) <= threshold {
+            return true;
+        }
+    }
+    if a.page.host == b.page.host {
+        return false;
+    }
+    let title = |d: &Doc| -> String {
+        d.page
+            .title
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let (ta, tb) = (title(a), title(b));
+    ta.chars().count() >= 4 && ta == tb && path_of(&a.page.url) == path_of(&b.page.url)
+}
+
+/// A URL without its scheme and host: `http://x.onion/a?b` → `/a?b`.
+fn path_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    match rest.find('/') {
+        Some(i) => &rest[i..],
+        None => "/",
     }
 }
 

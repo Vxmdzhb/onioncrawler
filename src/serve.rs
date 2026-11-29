@@ -464,6 +464,9 @@ struct Filters {
     /// page size is server config). Carried through every pager and facet link so
     /// paging keeps the chosen size.
     limit: Option<usize>,
+    /// `?collapse=0`: every address listed on its own instead of mirrors
+    /// grouped. Carried through the links like the rest.
+    ungrouped: bool,
 }
 
 impl Filters {
@@ -482,6 +485,7 @@ impl Filters {
             limit: get(params, "limit")
                 .and_then(|v| v.parse::<i64>().ok())
                 .map(|n| n.clamp(1, 100) as usize),
+            ungrouped: matches!(get(params, "collapse"), Some("0" | "false" | "off")),
         }
     }
 
@@ -513,6 +517,9 @@ impl Filters {
         }
         if let Some(n) = self.limit {
             pairs.push(("limit".to_string(), n.to_string()));
+        }
+        if self.ungrouped {
+            pairs.push(("collapse".to_string(), "0".to_string()));
         }
         urlencode(&pairs)
     }
@@ -674,13 +681,28 @@ fn result_html(h: &SearchHit) -> String {
         .as_deref()
         .filter(|t| !t.is_empty())
         .unwrap_or(&h.url);
+    let mirrors = if h.mirrors.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = h
+            .mirrors
+            .iter()
+            .map(|m| format!("<li>{}</li>", esc(m)))
+            .collect();
+        format!(
+            "<details class=mirrors><summary>also at {} other address{}</summary><ul>{}</ul></details>",
+            h.mirrors.len(),
+            if h.mirrors.len() == 1 { "" } else { "es" },
+            items.join("")
+        )
+    };
     format!(
         "<div class=result>\
 <div class=title>{t}</div>\
 <div class=url>{u}</div>\
 <div class=snip>{s}</div>\
 <div class=meta>host: {host} · lang: {lang} · last seen: {seen}</div>\
-</div>",
+{mirrors}</div>",
         t = esc(title),
         u = esc(&h.url),
         s = safe_snippet(&h.snippet),
@@ -1064,7 +1086,9 @@ impl SearchServer {
             authority_weight: get(params, "authority")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.0),
-            collapse: matches!(get(params, "collapse"), Some("1" | "true" | "on")),
+            // On unless asked off: the same page under many onion addresses is
+            // the common case, and listing it once per address floods the page.
+            collapse: !f.ungrouped,
             simhash_threshold: 3,
         };
         (q, limit, page, f, opts)
@@ -1094,8 +1118,8 @@ This index serves .onion pages only.</p>",
                 offset + 1,
                 (offset + limit).min(res.total),
                 res.total,
-                if opts.collapse {
-                    " · near-duplicate mirrors collapsed"
+                if res.hits.iter().any(|h| !h.mirrors.is_empty()) {
+                    " · mirrors grouped"
                 } else {
                     ""
                 }
@@ -1119,7 +1143,7 @@ This index serves .onion pages only.</p>",
                     f.qs(&q, page - 1)
                 ));
             }
-            if offset_has_more(res.total, page, limit) {
+            if res.more {
                 b.push_str(&format!(
                     "<a href='/search?{}'>Next »</a>",
                     f.qs(&q, page + 1)
@@ -1137,8 +1161,13 @@ This index serves .onion pages only.</p>",
         let res = store.search(&q, &opts);
         let mut items = Vec::with_capacity(res.hits.len());
         for h in &res.hits {
+            let mirrors: Vec<String> = h
+                .mirrors
+                .iter()
+                .map(|m| format!("\"{}\"", json_str(m)))
+                .collect();
             items.push(format!(
-                "{{\"url\":\"{}\",\"title\":{},\"host\":\"{}\",\"lang\":{},\"snippet\":\"{}\",\"rank\":{},\"fetched_at\":{},\"last_seen\":{}}}",
+                "{{\"url\":\"{}\",\"title\":{},\"host\":\"{}\",\"lang\":{},\"snippet\":\"{}\",\"rank\":{},\"fetched_at\":{},\"last_seen\":{},\"mirrors\":[{}]}}",
                 json_str(&h.url),
                 h.title.as_ref().map(|t| format!("\"{}\"", json_str(t))).unwrap_or_else(|| "null".to_string()),
                 json_str(&h.host),
@@ -1147,13 +1176,15 @@ This index serves .onion pages only.</p>",
                 h.rank,
                 opt_num(h.fetched_at),
                 opt_num(h.last_seen),
+                mirrors.join(","),
             ));
         }
         let out = format!(
-            "{{\"query\":\"{}\",\"total\":{},\"count\":{},\"results\":[{}]}}",
+            "{{\"query\":\"{}\",\"total\":{},\"count\":{},\"more\":{},\"results\":[{}]}}",
             json_str(&q),
             res.total,
             res.hits.len(),
+            res.more,
             items.join(",")
         );
         Resp::json(200, out)
@@ -1593,10 +1624,6 @@ fn summary_json(s: &SubmitSummary, extra: &str) -> String {
         "{{\"ok\":{},\"dup\":{},\"not-onion\":{},\"blocked\":{},\"capped\":{},\"skipped\":{},\"results\":[{}]{extra}}}",
         s.ok, s.dup, s.not_onion, s.blocked, s.capped, s.skipped, results.join(",")
     )
-}
-
-fn offset_has_more(total: usize, page: usize, limit: usize) -> bool {
-    page * limit < total
 }
 
 const ROBOTS: &str = "User-agent: *\nDisallow: /\n";
@@ -2094,12 +2121,14 @@ placeholder='search indexed .onion pages' autofocus>\
     fn pager_links_preserve_every_filter() {
         let srv = server_with_many_hosts(8);
         // `host=` is blank (dropped, like the reference), the other three are
-        // active; the fixture pages sit inside the date window.
+        // active; the fixture pages sit inside the date window. The fixture's
+        // pages are mirrors of each other, so grouping is off, and stays off
+        // in the links.
         let target =
-            "/search?q=widget&host=&lang=en&since=1970-01-01&until=2038-01-01&limit=1&page=2";
+            "/search?q=widget&host=&lang=en&since=1970-01-01&until=2038-01-01&limit=1&collapse=0&page=2";
         let b = body(&srv.route("GET", target, "", None));
-        let want_prev = "<a href='/search?q=widget&page=1&lang=en&since=1970-01-01&until=2038-01-01&limit=1'>« Prev</a>";
-        let want_next = "<a href='/search?q=widget&page=3&lang=en&since=1970-01-01&until=2038-01-01&limit=1'>Next »</a>";
+        let want_prev = "<a href='/search?q=widget&page=1&lang=en&since=1970-01-01&until=2038-01-01&limit=1&collapse=0'>« Prev</a>";
+        let want_next = "<a href='/search?q=widget&page=3&lang=en&since=1970-01-01&until=2038-01-01&limit=1&collapse=0'>Next »</a>";
         assert!(b.contains(want_prev), "{b}");
         assert!(b.contains(want_next), "{b}");
         // and the window really is the requested size (`limit` is kept in the href,
@@ -2121,6 +2150,7 @@ placeholder='search indexed .onion pages' autofocus>\
             since: None,
             until: None,
             limit: Some(25),
+            ungrouped: false,
         };
         assert_eq!(
             f.qs("dark web", 3),
@@ -2973,5 +3003,94 @@ placeholder='search indexed .onion pages' autofocus>\
         assert!(body(&r).contains("queue is full"));
         let _ = std::fs::remove_file(inbox.path());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// One site published under two addresses: same title, same path, the text
+    /// differing only where each page names its own address.
+    fn mirrored() -> SearchServer {
+        let mut s = Store::new();
+        for (c, extra) in [('m', ""), ('n', " plus a footer line")] {
+            let host = format!("{}.onion", c.to_string().repeat(56));
+            s.ensure_host(&host, 1.0);
+            s.store_page(
+                &onion(c, "forum/index"),
+                &host,
+                Some("The Gadget Forum"),
+                Some(&format!(
+                    "welcome to the gadget forum, mirror of record at {host}{extra}"
+                )),
+                Some(&host),
+                Some(200),
+                Some("text/html"),
+                None,
+                10.0,
+                false,
+                None,
+                None,
+                None,
+            );
+        }
+        SearchServer::new(Arc::new(Mutex::new(s)), "")
+    }
+
+    #[test]
+    fn mirrors_are_grouped_under_one_result() {
+        let srv = mirrored();
+        let r = srv.route("GET", "/api/search?q=gadget", "", None);
+        let b = body(&r);
+        assert!(b.contains("\"count\":1"), "{b}");
+        assert!(b.contains("\"total\":2"));
+        assert!(
+            b.contains(&format!("\"mirrors\":[\"{}\"]", onion('n', "forum/index")))
+                || b.contains(&format!("\"mirrors\":[\"{}\"]", onion('m', "forum/index")))
+        );
+        // Two matches, one result: there is no next page.
+        assert!(b.contains("\"more\":false"));
+        let one = body(&srv.route("GET", "/api/search?q=gadget&limit=1&collapse=0", "", None));
+        assert!(one.contains("\"more\":true"));
+        // Off on request.
+        let off = body(&srv.route("GET", "/api/search?q=gadget&collapse=0", "", None));
+        assert!(off.contains("\"count\":2") && off.contains("\"mirrors\":[]"));
+        // The HTML page lists them under the result.
+        let page = body(&srv.route("GET", "/search?q=gadget", "", None));
+        assert!(page.contains("also at 1 other address<"));
+    }
+
+    #[test]
+    fn different_pages_with_one_title_are_not_mirrors() {
+        let mut s = Store::new();
+        for (c, path, text) in [
+            (
+                'p',
+                "a",
+                "apples are red and crisp in autumn orchards everywhere",
+            ),
+            (
+                'q',
+                "b",
+                "submarines dive deep beneath the cold northern ocean",
+            ),
+        ] {
+            let host = format!("{}.onion", c.to_string().repeat(56));
+            s.ensure_host(&host, 1.0);
+            s.store_page(
+                &onion(c, path),
+                &host,
+                Some("Home"),
+                Some(text),
+                Some(&host),
+                Some(200),
+                Some("text/html"),
+                None,
+                10.0,
+                false,
+                None,
+                None,
+                None,
+            );
+        }
+        let srv = SearchServer::new(Arc::new(Mutex::new(s)), "");
+        let b = body(&srv.route("GET", "/api/search?q=home", "", None));
+        assert!(b.contains("\"count\":2"), "{b}");
     }
 }
