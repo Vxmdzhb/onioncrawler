@@ -1228,6 +1228,139 @@ impl Store {
         ids.len()
     }
 
+    /// Apply a list edit to what is already indexed: every page `abuse` now
+    /// drops (its host listed, or a listed keyword in its title or text) is
+    /// deleted, and each listed host is blocked like a purge, with the reason
+    /// `abuse-list` so that taking it off the list lifts the block. Returns
+    /// the pages removed.
+    pub fn purge_blocked(&mut self, abuse: &crate::abuse::AbuseFilter) -> usize {
+        let ids: Vec<i64> = self
+            .pages
+            .values()
+            .filter(|p| {
+                abuse
+                    .page_blocked_at(
+                        &p.url,
+                        &p.host,
+                        p.title.as_deref().unwrap_or(""),
+                        p.body.as_deref().unwrap_or(""),
+                    )
+                    .is_some()
+            })
+            .map(|p| p.id)
+            .collect();
+        for pid in &ids {
+            if let Some(p) = self.pages.remove(pid) {
+                self.pages_by_url.remove(&p.url);
+            }
+            self.entities.remove(pid);
+        }
+        // The listed hosts, and the known hosts a `host:` pattern matches.
+        let mut blocked = abuse.hosts();
+        if abuse.has_host_patterns() {
+            blocked.extend(
+                self.hosts
+                    .keys()
+                    .filter(|h| abuse.host_pattern_hit(h).is_some())
+                    .cloned(),
+            );
+            blocked.sort();
+            blocked.dedup();
+        }
+        for host in blocked {
+            let row = self
+                .hosts
+                .entry(host.clone())
+                .or_insert_with(|| HostRow::seen(0.0));
+            if row.state != "blocked" {
+                row.state = "blocked".to_string();
+                row.trapped_reason = Some("abuse-list".to_string());
+            }
+            for r in self.frontier.values_mut() {
+                if r.host == host && (r.status == "queued" || r.status == "leased") {
+                    r.status = "error".to_string();
+                    r.last_error = Some("host-blocked:abuse-list".to_string());
+                }
+            }
+        }
+        ids.len()
+    }
+
+    /// Lift the block a blocklist put on `host` (reason `abuse-list`, or
+    /// `abuse-host` from a crawl), once it is off the list. An admin purge stays.
+    /// Returns whether the host was unblocked; its pages come back as it is
+    /// crawled again.
+    pub fn unblock_listed_host(&mut self, host: &str) -> bool {
+        let host = normalize_host(host);
+        match self.hosts.get_mut(&host) {
+            Some(row)
+                if row.state == "blocked"
+                    && matches!(
+                        row.trapped_reason.as_deref(),
+                        Some("abuse-list" | "abuse-host")
+                    ) =>
+            {
+                row.state = STATE_ACTIVE.to_string();
+                row.trapped_reason = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Lift every block the lists put on a host (reason `abuse-list` or
+    /// `abuse-host`) that `abuse` no longer calls for — after a `host:`
+    /// pattern is taken off the list, say. Returns how many were lifted.
+    pub fn unblock_unlisted(&mut self, abuse: &crate::abuse::AbuseFilter) -> usize {
+        let mut n = 0;
+        for (host, row) in &mut self.hosts {
+            if row.state == "blocked"
+                && matches!(
+                    row.trapped_reason.as_deref(),
+                    Some("abuse-list" | "abuse-host")
+                )
+                && !abuse.host_blocked(host)
+            {
+                row.state = STATE_ACTIVE.to_string();
+                row.trapped_reason = None;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// How many indexed pages `abuse` would take out, and the URLs of the
+    /// first `sample` of them (sorted), changing nothing: what an entry would
+    /// do before it goes on a list.
+    #[must_use]
+    pub fn pages_blocked_by(
+        &self,
+        abuse: &crate::abuse::AbuseFilter,
+        sample: usize,
+    ) -> (usize, Vec<String>) {
+        let mut urls: Vec<&str> = self
+            .pages
+            .values()
+            .filter(|p| {
+                abuse
+                    .page_blocked_at(
+                        &p.url,
+                        &p.host,
+                        p.title.as_deref().unwrap_or(""),
+                        p.body.as_deref().unwrap_or(""),
+                    )
+                    .is_some()
+            })
+            .map(|p| p.url.as_str())
+            .collect();
+        let n = urls.len();
+        urls.sort_unstable();
+        (
+            n,
+            urls.into_iter().take(sample).map(str::to_string).collect(),
+        )
+    }
+
     // ---------------------------------------------------------------- stats
     /// Frontier row counts grouped by status.
     #[must_use]

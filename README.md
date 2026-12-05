@@ -34,6 +34,60 @@ likely phishing **clone**.
   own) by pinning its real root.
 - `crawl --no-mirror-lists` turns the `/mirrors.txt` fetch off.
 
+## Abuse lists
+
+The crawler drops a page on a listed host, a page with a listed keyword in
+its title or text, a page a listed pattern matches, and a page embedding
+listed media, and refuses listed hosts as seeds. The lists are plain files,
+one entry a line, `#` for comments: `--blocklist-hosts`,
+`--blocklist-keywords`, `--blocklist-patterns`, `--blocklist-media` (hex
+SHA-256), and `--blocklist-host-md5` (Ahmia's `md5(host)` list, read only).
+
+### Patterns
+
+A pattern is a regular expression, matched without regard to case. It looks
+at the page's title and text, unless a prefix sends it elsewhere:
+
+| Entry | Looks at |
+|---|---|
+| `free\s+(?:btc\|bitcoin)` or `page:…` | the title and the text |
+| `title:^buy\b` | the title |
+| `text:\b\d{16}\b` | the text (its first MiB) |
+| `url:/(?:wp-admin\|phpmyadmin)/` | the page's URL |
+| `host:^(?:scam\|fake)` | the onion host: a match is never crawled, as if listed |
+
+The syntax is the usual subset: `.`, sets (`[a-z]`, `[^…]`), `\d \w \s \b`
+and their capitals, `^ $` (the start and end of the title, text, URL or
+host), `* + ? {n} {n,} {n,m}` (counts up to 100), `|`, `(…)` and `(?:…)`.
+Backreferences and lookaround are refused: they need backtracking, and the
+engine (`src/pattern.rs`) has none — it runs every pattern in one pass over
+the text, in time linear in its length whatever the pattern, so a page
+crafted against the filter cannot stall the crawl. In the file, only a line
+*starting* with `#` is a comment; write `\#` for a pattern that starts with
+one. A line that does not compile is left out (and reported, below).
+
+### Editing the lists from the search server
+
+The search server edits the hosts, keywords, patterns and media behind its
+admin token:
+
+- `GET /api/blocklist` lists them, with the patterns that do not compile
+  (`pattern_invalid`) and the number of Ahmia digests.
+- `POST /blocklist` with `kind` (`host`, `keyword`, `pattern` or `media`),
+  `value`, and `op`:
+  - `add` (the default) takes out of the index what the entry now matches: a
+    host's pages (and the host is blocked), the pages a keyword or pattern
+    matches (and the hosts a `host:` pattern matches are blocked). A pattern
+    that matches an empty text (`a*`, `x?`) is refused: it would match every
+    page.
+  - `test` changes nothing and answers how many indexed pages the entry would
+    take out, with up to ten of their URLs: try a pattern before adding it.
+  - `remove` takes it off, and lifts the blocks it had put on hosts; an admin
+    purge stays. Media entries apply as pages are fetched.
+
+The file is rewritten atomically and keeps its comments. A running crawl
+keeps the lists it started with; the next run reads the new ones.
+
 ## History
 
 This repository was split out of https://github.com/Vxmdzhb/astrx-suite with the full history of its files, each followed back through its renames. The cross-check goldens are explained in [GOLDENS.md](GOLDENS.md).

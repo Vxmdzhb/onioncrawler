@@ -54,7 +54,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::abuse::{load_abuse_filter, AbuseFilter};
+use crate::abuse::{AbuseFilter, BlocklistFiles};
 use crate::canonical::canonicalize;
 use crate::crawler::{CrawlConfig, Crawler};
 use crate::fetcher::Fetcher;
@@ -110,6 +110,7 @@ struct Blocklists {
     keywords: String,
     media: String,
     host_md5: String,
+    patterns: String,
 }
 
 impl Default for Blocklists {
@@ -119,6 +120,7 @@ impl Default for Blocklists {
             keywords: "blocklist_keywords.txt".to_string(),
             media: "blocklist_media.txt".to_string(),
             host_md5: String::new(),
+            patterns: "blocklist_patterns.txt".to_string(),
         }
     }
 }
@@ -418,6 +420,10 @@ fn take_blocklist(
         "--blocklist-media" => {
             *i += 1;
             b.media = need(toks, *i, "--blocklist-media")?.to_string();
+        }
+        "--blocklist-patterns" => {
+            *i += 1;
+            b.patterns = need(toks, *i, "--blocklist-patterns")?.to_string();
         }
         "--blocklist-host-md5" if allow_md5 => {
             *i += 1;
@@ -1065,25 +1071,29 @@ fn parse_direct_map(entries: &[String]) -> Result<HashMap<String, (String, u16)>
 
 /// An [`AbuseFilter`] from the configured paths (an empty path = no list).
 fn build_abuse(b: &Blocklists) -> AbuseFilter {
-    let opt = |s: &str| {
-        if s.is_empty() {
-            None
-        } else {
-            Some(s.to_string())
-        }
-    };
-    load_abuse_filter(
-        opt(&b.hosts).as_deref(),
-        opt(&b.keywords).as_deref(),
-        opt(&b.media).as_deref(),
-        opt(&b.host_md5).as_deref(),
-    )
+    blocklist_files(b).filter()
+}
+
+/// The list files the search server's admin endpoints edit (an empty path =
+/// no file for that list).
+fn blocklist_files(b: &Blocklists) -> BlocklistFiles {
+    let opt = |s: &str| (!s.is_empty()).then(|| std::path::PathBuf::from(s));
+    BlocklistFiles {
+        hosts: opt(&b.hosts),
+        keywords: opt(&b.keywords),
+        media: opt(&b.media),
+        host_md5: opt(&b.host_md5),
+        patterns: opt(&b.patterns),
+    }
 }
 
 /// True when no blocklist at all is configured — the Python `cmd_crawl` warning
 /// condition (operators of a public .onion index MUST filter abuse).
 fn abuse_is_empty(a: &AbuseFilter) -> bool {
-    a.hosts().is_empty() && a.keywords().is_empty() && a.media_hashes().is_empty()
+    a.hosts().is_empty()
+        && a.keywords().is_empty()
+        && a.media_hashes().is_empty()
+        && !a.has_patterns()
 }
 
 /// Build the [`CrawlConfig`] from the parsed flags — the port of the Python
@@ -1487,7 +1497,7 @@ async fn run_search(a: SearchArgs) -> ExitCode {
             },
             ..ServeConfig::default()
         })
-        .with_abuse(Arc::new(build_abuse(&a.blocklists)));
+        .with_blocklists(blocklist_files(&a.blocklists));
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -1837,6 +1847,7 @@ options:
   --blocklist-hosts FILE     host blocklist (default: blocklist_hosts.txt)
   --blocklist-keywords FILE  keyword blocklist (default: blocklist_keywords.txt)
   --blocklist-media FILE     hex sha256 media blocklist (default: blocklist_media.txt)
+  --blocklist-patterns FILE  regex blocklist, see README (default: blocklist_patterns.txt)
   --blocklist-host-md5 FILE  Ahmia md5(domain) banlist (default: none)
   --log-format FMT           log as 'text' (default, human) or 'json'
                              (one object per line)
@@ -1872,6 +1883,7 @@ options:
   --blocklist-hosts FILE     host blocklist (default: blocklist_hosts.txt)
   --blocklist-keywords FILE  keyword blocklist (default: blocklist_keywords.txt)
   --blocklist-media FILE     media blocklist (default: blocklist_media.txt)
+  --blocklist-patterns FILE  regex blocklist (default: blocklist_patterns.txt)
   --blocklist-host-md5 FILE  Ahmia md5(domain) banlist (default: none)
   -v, --verbose              log one access line per request to stderr
   --log-format FMT           log as 'text' (default, human) or 'json'
@@ -1910,6 +1922,7 @@ options:
   --blocklist-hosts FILE     host blocklist (default: blocklist_hosts.txt)
   --blocklist-keywords FILE  keyword blocklist (default: blocklist_keywords.txt)
   --blocklist-media FILE     media blocklist (default: blocklist_media.txt)
+  --blocklist-patterns FILE  regex blocklist (default: blocklist_patterns.txt)
 
 exit codes: 0 ok, 2 when no URL was given.
 "
@@ -1933,6 +1946,7 @@ options:
   --blocklist-hosts FILE     host blocklist (default: blocklist_hosts.txt)
   --blocklist-keywords FILE  keyword blocklist (default: blocklist_keywords.txt)
   --blocklist-media FILE     media blocklist (default: blocklist_media.txt)
+  --blocklist-patterns FILE  regex blocklist (default: blocklist_patterns.txt)
 
 exit codes: 0 ok, 2 when no seed was given.
 "
@@ -2553,6 +2567,7 @@ not-a-url\n{b}\n",
             keywords: String::new(),
             media: String::new(),
             host_md5: String::new(),
+            patterns: String::new(),
         });
         assert!(abuse_is_empty(&empty));
         let loaded = build_abuse(&Blocklists {
@@ -2676,6 +2691,7 @@ not-a-url\n{b}\n",
                 keywords: String::new(),
                 media: String::new(),
                 host_md5: String::new(),
+                patterns: String::new(),
             },
         };
         assert_eq!(
@@ -2716,6 +2732,7 @@ not-a-url\n{b}\n",
                 keywords: String::new(),
                 media: String::new(),
                 host_md5: String::new(),
+                patterns: String::new(),
             },
         };
         assert_eq!(

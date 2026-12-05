@@ -41,10 +41,13 @@
 //!   sending a byte at a time can't hold a task and a file descriptor forever.
 //! * **A header cap and a body budget**: see `handle_conn_from`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
-use crate::abuse::AbuseFilter;
+use crate::abuse::{AbuseFilter, BlocklistFiles, ListKind, ListsStamp};
+
+/// How often the search server looks whether a list file changed.
+const LISTS_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 use crate::inbox::{AppendError, Inbox};
 use crate::lang::known_languages;
 use crate::onion::normalize_host;
@@ -834,7 +837,15 @@ fn facet_html(q: &str, f: &Filters, facets: &Facets) -> String {
 #[derive(Clone)]
 pub struct SearchServer {
     store: Arc<Mutex<Store>>,
-    abuse: Option<Arc<AbuseFilter>>,
+    /// The abuse filter submissions go through; swapped whole when an admin
+    /// edits the lists, so every clone of this handle sees the edit.
+    abuse: Arc<RwLock<Option<Arc<AbuseFilter>>>>,
+    /// The operator's list files, when the admin endpoints may edit them.
+    lists: Option<Arc<BlocklistFiles>>,
+    /// When the list files were last looked at, and how they were then: a
+    /// file edited by hand, or Ahmia's list fetched anew, is read again
+    /// within [`LISTS_RECHECK`] of the change, without a restart.
+    lists_seen: Arc<Mutex<(Option<Instant>, ListsStamp)>>,
     base_url: String,
     config: ServeConfig,
     /// The two rate-limit buckets, shared by every clone of this handle — a
@@ -869,7 +880,9 @@ impl SearchServer {
         SearchServer {
             limiter: Arc::new(Mutex::new(buckets(&config.rate_limits))),
             store,
-            abuse: None,
+            abuse: Arc::new(RwLock::new(None)),
+            lists: None,
+            lists_seen: Arc::new(Mutex::new((None, Vec::new()))),
             base_url: base_url.into(),
             config,
             started: Instant::now(),
@@ -904,9 +917,45 @@ impl SearchServer {
 
     /// Attach an abuse filter so submissions to blocklisted hosts are refused.
     #[must_use]
-    pub fn with_abuse(mut self, abuse: Arc<AbuseFilter>) -> Self {
-        self.abuse = Some(abuse);
+    pub fn with_abuse(self, abuse: Arc<AbuseFilter>) -> Self {
+        *self.abuse.write().expect("abuse lock") = Some(abuse);
         self
+    }
+
+    /// Let the admin endpoints (`GET /api/blocklist`, `POST /blocklist`) read
+    /// and edit the operator's list files, and filter by what they hold.
+    #[must_use]
+    pub fn with_blocklists(mut self, files: BlocklistFiles) -> Self {
+        let filter = Arc::new(files.filter());
+        *self.abuse.write().expect("abuse lock") = Some(filter);
+        *self.lists_seen.lock().expect("lists lock") = (Some(Instant::now()), files.stamp());
+        self.lists = Some(Arc::new(files));
+        self
+    }
+
+    /// The abuse filter in force now: read again from the list files when
+    /// one of them has changed since it was last read.
+    fn abuse(&self) -> Option<Arc<AbuseFilter>> {
+        if let Some(lists) = self.lists.as_deref() {
+            let mut seen = self.lists_seen.lock().expect("lists lock");
+            if seen.0.is_none_or(|t| t.elapsed() >= LISTS_RECHECK) {
+                let now = lists.stamp();
+                if now != seen.1 {
+                    *self.abuse.write().expect("abuse lock") = Some(Arc::new(lists.filter()));
+                    seen.1 = now;
+                }
+                seen.0 = Some(Instant::now());
+            }
+        }
+        self.abuse.read().expect("abuse lock").clone()
+    }
+
+    /// Put `files`' filter in force, as they are now.
+    fn reload_lists(&self, files: &BlocklistFiles) -> Arc<AbuseFilter> {
+        let filter = Arc::new(files.filter());
+        *self.abuse.write().expect("abuse lock") = Some(Arc::clone(&filter));
+        *self.lists_seen.lock().expect("lists lock") = (Some(Instant::now()), files.stamp());
+        filter
     }
 
     fn refresh(&self, store: &mut Store) -> std::io::Result<()> {
@@ -979,11 +1028,12 @@ impl SearchServer {
         };
         let now = now_secs();
         let mut added = 0;
+        let abuse = self.abuse();
         for q in queued {
             let caps = (!q.trusted).then_some(self.config.submit_caps);
             added += submit_many(
                 store,
-                self.abuse.as_deref(),
+                abuse.as_deref(),
                 [q.url],
                 self.config.allow_v2,
                 caps,
@@ -1102,12 +1152,16 @@ impl SearchServer {
                 "/purge" => self.do_purge(&params, body, auth),
                 "/purge-set" => self.do_purge_set(&params, body, auth),
                 "/mirrors/pin" => self.do_pin(&params, body, auth),
+                "/blocklist" => self.do_blocklist(&params, body, auth),
                 "/recrawl" => self.do_recrawl(auth),
                 _ => Resp::json(404, "{\"error\":\"not found\"}".to_string()),
             };
         }
         if method != "GET" && method != "HEAD" {
             return Resp::json(405, "{\"error\":\"method not allowed\"}".to_string());
+        }
+        if path == "/api/blocklist" {
+            return self.api_blocklist(auth);
         }
         if self
             .refresh(&mut self.store.lock().expect("store lock"))
@@ -1535,10 +1589,11 @@ offline. Text only; no scripts or media.</p>\
             (None, None)
         };
         let now = now_secs();
+        let abuse = self.abuse();
         let submit = |store: &mut Store, urls: Vec<String>| {
             submit_many(
                 store,
-                self.abuse.as_deref(),
+                abuse.as_deref(),
                 urls,
                 self.config.allow_v2,
                 caps,
@@ -1663,6 +1718,176 @@ offline. Text only; no scripts or media.</p>\
                 "{{\"purged\":[{}]{}}}",
                 purged.join(","),
                 commit.json_fields()
+            ),
+        )
+    }
+
+    /// `GET /api/blocklist` — admin: the operator's lists (hosts, keywords,
+    /// media, patterns), the patterns that do not compile (not in force), and
+    /// how many digests the fetched Ahmia list holds. Behind the token: the
+    /// keyword and pattern lists say what is being looked for.
+    fn api_blocklist(&self, auth: Option<&str>) -> Resp {
+        if !self.admin_ok(auth) {
+            return self.auth_error();
+        }
+        let Some(lists) = self.lists.as_deref() else {
+            return Resp::json(404, "{\"error\":\"no blocklist files\"}".to_string());
+        };
+        let arr = |v: Vec<String>| {
+            let items: Vec<String> = v.iter().map(|e| format!("\"{}\"", json_str(e))).collect();
+            format!("[{}]", items.join(","))
+        };
+        let section = |kind: ListKind| {
+            format!(
+                "\"{}\":{{\"editable\":{},\"entries\":{}}}",
+                kind.as_str(),
+                lists.editable(kind),
+                arr(lists.entries(kind))
+            )
+        };
+        let invalid: Vec<String> = lists
+            .invalid_patterns()
+            .iter()
+            .map(|(e, why)| {
+                format!(
+                    "{{\"entry\":\"{}\",\"why\":\"{}\"}}",
+                    json_str(e),
+                    json_str(why)
+                )
+            })
+            .collect();
+        Resp::json(
+            200,
+            format!(
+                "{{{},{},{},{},\"pattern_invalid\":[{}],\"host_md5_count\":{}}}",
+                section(ListKind::Host),
+                section(ListKind::Keyword),
+                section(ListKind::Media),
+                section(ListKind::Pattern),
+                invalid.join(","),
+                lists.host_md5_count()
+            ),
+        )
+    }
+
+    /// `POST /blocklist` — admin: `kind` (host | keyword | media | pattern),
+    /// `value`, and `op`: add (the default), remove, or test. An addition also
+    /// takes out of the index whatever it now matches (a listed host's pages,
+    /// and blocks the host; the pages a keyword or pattern matches, and blocks
+    /// the hosts a `host:` pattern matches) and commits; a removal lifts the
+    /// blocks the entry had put on hosts. A test changes nothing: it says how
+    /// many indexed pages the entry would take out, with a sample of their
+    /// URLs. Media digests apply as pages are fetched: the index keeps no
+    /// media to check.
+    fn do_blocklist(&self, params: &[(String, String)], body: &str, auth: Option<&str>) -> Resp {
+        if !self.admin_ok(auth) {
+            return self.auth_error();
+        }
+        let Some(lists) = self.lists.clone() else {
+            return Resp::json(404, "{\"error\":\"no blocklist files\"}".to_string());
+        };
+        let form = parse_qsl(body, true);
+        let field = |name: &str| {
+            form.iter()
+                .chain(params.iter())
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let Some(kind) = ListKind::parse(&field("kind")) else {
+            return Resp::json(
+                400,
+                "{\"error\":\"kind must be host, keyword, media or pattern\"}".to_string(),
+            );
+        };
+        let value = field("value");
+        let op = field("op");
+        let remove = op == "remove";
+        let entry = match kind.normalize(&value) {
+            Ok(e) => e,
+            Err(why) => return Resp::json(400, format!("{{\"error\":\"{}\"}}", json_str(&why))),
+        };
+        if !remove {
+            if let Err(why) = kind.check(&entry) {
+                return Resp::json(400, format!("{{\"error\":\"{}\"}}", json_str(&why)));
+            }
+        }
+        // What is already indexed that the entry matches.
+        let one = match kind {
+            ListKind::Host => AbuseFilter::new(std::slice::from_ref(&entry), &[], &[], &[]),
+            ListKind::Keyword => AbuseFilter::new(&[], std::slice::from_ref(&entry), &[], &[]),
+            ListKind::Pattern => AbuseFilter::default().with_patterns(std::slice::from_ref(&entry)),
+            ListKind::Media => AbuseFilter::default(),
+        };
+        if op == "test" {
+            let (n, sample) = self
+                .store
+                .lock()
+                .expect("store lock")
+                .pages_blocked_by(&one, 10);
+            let sample: Vec<String> = sample
+                .iter()
+                .map(|u| format!("\"{}\"", json_str(u)))
+                .collect();
+            return Resp::json(
+                200,
+                format!(
+                    "{{\"ok\":true,\"kind\":\"{}\",\"value\":\"{}\",\"op\":\"test\",\"pages_matching\":{},\"sample\":[{}]}}",
+                    kind.as_str(),
+                    json_str(&entry),
+                    n,
+                    sample.join(",")
+                ),
+            );
+        }
+        let edited = if remove {
+            lists.remove(kind, &entry)
+        } else {
+            lists.add(kind, &entry)
+        };
+        let changed = match edited {
+            Ok(changed) => changed,
+            Err(why) => return Resp::json(500, format!("{{\"error\":\"{}\"}}", json_str(&why))),
+        };
+        let now_in_force = self.reload_lists(&lists);
+
+        // What is already indexed follows the edit.
+        let touch_index = changed && kind != ListKind::Media;
+        let (pages, commit) = if touch_index {
+            match self.mutate(|store| {
+                if remove {
+                    let lifted = match kind {
+                        ListKind::Host => store.unblock_listed_host(&entry),
+                        ListKind::Pattern => store.unblock_unlisted(&now_in_force) > 0,
+                        _ => false,
+                    };
+                    (0, lifted)
+                } else {
+                    let n = store.purge_blocked(&one);
+                    if kind == ListKind::Host || one.has_host_patterns() {
+                        store.compute_mirror_sets();
+                    }
+                    (n, true)
+                }
+            }) {
+                Ok(v) => v,
+                Err(response) => return response,
+            }
+        } else {
+            (0, Commit::NoChange)
+        };
+        Resp::json(
+            if touch_index { commit.status() } else { 200 },
+            format!(
+                "{{\"ok\":true,\"kind\":\"{}\",\"value\":\"{}\",\"op\":\"{}\",\"{}\":{},\"duplicate\":{},\"pages_removed\":{}{}}}",
+                kind.as_str(),
+                json_str(&entry),
+                if remove { "remove" } else { "add" },
+                if remove { "removed" } else { "added" },
+                changed,
+                !remove && !changed,
+                pages,
+                if touch_index { commit.json_fields() } else { String::new() }
             ),
         )
     }
@@ -2772,6 +2997,285 @@ placeholder='search indexed .onion pages' autofocus>\
         assert!(body(&r).contains("\"host\":\"a.onion\""));
         // its pages are gone from search now
         assert!(body(&srv.route("GET", "/api/search?q=widget", "", None)).contains("\"total\":0"));
+    }
+
+    fn lists_dir(tag: &str, line: u32) -> (std::path::PathBuf, BlocklistFiles) {
+        let dir = std::env::temp_dir().join(format!(
+            "onioncrawler_lists_{tag}_{}_{line}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md5 = dir.join("ahmia.txt");
+        std::fs::write(&md5, "0123456789abcdef0123456789abcdef\n").unwrap();
+        let files = BlocklistFiles {
+            hosts: Some(dir.join("hosts.txt")),
+            keywords: Some(dir.join("keywords.txt")),
+            media: Some(dir.join("media.txt")),
+            host_md5: Some(md5),
+            patterns: Some(dir.join("patterns.txt")),
+        };
+        (dir, files)
+    }
+
+    /// A form body: each value percent-encoded.
+    fn form(pairs: &[(&str, &str)]) -> String {
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                let enc: String = v
+                    .bytes()
+                    .map(|b| {
+                        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                            (b as char).to_string()
+                        } else {
+                            format!("%{b:02X}")
+                        }
+                    })
+                    .collect();
+                format!("{k}={enc}")
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    #[test]
+    fn patterns_are_tested_added_and_taken_off() {
+        let (dir, files) = lists_dir("patterns", line!());
+        let v3 = "c".repeat(56) + ".onion";
+        let srv = server_with_pages().with_admin("tok").with_blocklists(files);
+        {
+            let mut s = srv.store.lock().unwrap();
+            s.ensure_host(&v3, 1.0);
+            s.store_page(
+                &format!("http://{v3}/"),
+                &v3,
+                Some("Elsewhere"),
+                Some("nothing about it"),
+                Some("h3"),
+                Some(200),
+                Some("text/html"),
+                None,
+                12.0,
+                false,
+                None,
+                None,
+                None,
+            );
+        }
+        let tok = Some("Bearer tok");
+        let post = |pairs: &[(&str, &str)]| srv.route("POST", "/blocklist", &form(pairs), tok);
+
+        // a test changes nothing, and says what would go
+        let r = post(&[("kind", "pattern"), ("value", r"URL:/\d$"), ("op", "test")]);
+        assert_eq!(r.status, 200, "{}", body(&r));
+        assert!(body(&r).contains("\"pages_matching\":2"), "{}", body(&r));
+        assert!(
+            body(&r).contains("\"value\":\"url:/\\\\d$\""),
+            "{}",
+            body(&r)
+        );
+        assert!(body(&r).contains("http://a.onion/1"), "{}", body(&r));
+        assert!(body(&srv.route("GET", "/api/search?q=widget", "", None)).contains("\"total\":1"));
+
+        // a pattern on the text takes out the page it matches
+        let r = post(&[("kind", "pattern"), ("value", r"donate\s+1\w{25,}")]);
+        assert_eq!(r.status, 200, "{}", body(&r));
+        assert!(body(&r).contains("\"pages_removed\":1"), "{}", body(&r));
+
+        // a host pattern blocks the hosts it matches, and lets them go after
+        let r = post(&[("kind", "pattern"), ("value", "host:^c{20}")]);
+        assert!(body(&r).contains("\"pages_removed\":1"), "{}", body(&r));
+        let state = || {
+            srv.store
+                .lock()
+                .unwrap()
+                .get_host(&v3)
+                .map(|h| h.state.clone())
+        };
+        assert_eq!(state(), Some("blocked".to_string()));
+        let r = srv.route("POST", "/add", &format!("url=http://{v3}/x"), tok);
+        assert!(body(&r).contains("\"status\":\"blocked\""), "{}", body(&r));
+        let r = post(&[
+            ("kind", "pattern"),
+            ("value", "host:^c{20}"),
+            ("op", "remove"),
+        ]);
+        assert!(body(&r).contains("\"removed\":true"), "{}", body(&r));
+        assert_eq!(state(), Some("active".to_string()));
+
+        // refused: what does not compile, and what would match every page
+        for bad in ["(", "a*", "url:", r"\1", "#x"] {
+            let r = post(&[("kind", "pattern"), ("value", bad)]);
+            assert_eq!(r.status, 400, "{bad}: {}", body(&r));
+        }
+
+        // the list reads back; a hand-edited line that does not compile is
+        // reported, and not in force
+        let path = dir.join("patterns.txt");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("# a comment\n(broken\n");
+        std::fs::write(&path, text).unwrap();
+        let b = body(&srv.route("GET", "/api/blocklist", "", tok));
+        assert!(
+            b.contains(
+                r#""pattern":{"editable":true,"entries":["donate\\s+1\\w{25,}","(broken"]}"#
+            ),
+            "{b}"
+        );
+        assert!(
+            b.contains(r#""pattern_invalid":[{"entry":"(broken","#),
+            "{b}"
+        );
+        // and it can still be taken off
+        let r = post(&[("kind", "pattern"), ("value", "(broken"), ("op", "remove")]);
+        assert!(body(&r).contains("\"removed\":true"), "{}", body(&r));
+
+        // a list edited by hand is read again, without a restart
+        let e = "e".repeat(56) + ".onion";
+        let add =
+            |path: &str| body(&srv.route("POST", "/add", &format!("url=http://{e}/{path}"), tok));
+        let r = add("1");
+        assert!(!r.contains("\"status\":\"blocked\""), "{r}");
+        std::fs::write(dir.join("hosts.txt"), format!("{e}\n")).unwrap();
+        srv.lists_seen.lock().unwrap().0 = None; // as if LISTS_RECHECK had passed
+        let r = add("2");
+        assert!(r.contains("\"status\":\"blocked\""), "{r}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_admin_edits_the_lists_and_the_index_follows() {
+        let (dir, files) = lists_dir("edit", line!());
+        let v3 = "c".repeat(56) + ".onion";
+        let srv = server_with_pages().with_admin("tok").with_blocklists(files);
+        {
+            let mut s = srv.store.lock().unwrap();
+            s.ensure_host(&v3, 1.0);
+            s.store_page(
+                &format!("http://{v3}/"),
+                &v3,
+                Some("Elsewhere"),
+                Some("nothing about it"),
+                Some("h3"),
+                Some(200),
+                Some("text/html"),
+                None,
+                12.0,
+                false,
+                None,
+                None,
+                None,
+            );
+        }
+        // behind the token, both ways
+        assert_eq!(srv.route("GET", "/api/blocklist", "", None).status, 401);
+        assert_eq!(
+            srv.route("POST", "/blocklist", "kind=keyword&value=x", None)
+                .status,
+            401
+        );
+        let tok = Some("Bearer tok");
+
+        // a keyword takes out the pages it is in
+        let r = srv.route("POST", "/blocklist", "kind=keyword&value=Widgets", tok);
+        assert_eq!(r.status, 200, "{}", body(&r));
+        assert!(body(&r).contains("\"added\":true"), "{}", body(&r));
+        assert!(body(&r).contains("\"pages_removed\":1"), "{}", body(&r));
+        assert!(body(&srv.route("GET", "/api/search?q=widget", "", None)).contains("\"total\":0"));
+        // again: a duplicate, nothing removed
+        let r = srv.route("POST", "/blocklist", "kind=keyword&value=widgets", tok);
+        assert!(body(&r).contains("\"duplicate\":true"), "{}", body(&r));
+
+        // a host, pasted as a URL: its pages go and it is blocked
+        let r = srv.route(
+            "POST",
+            "/blocklist",
+            &format!("kind=host&value=http://{v3}/page"),
+            tok,
+        );
+        assert!(body(&r).contains("\"pages_removed\":1"), "{}", body(&r));
+        assert_eq!(
+            srv.store
+                .lock()
+                .unwrap()
+                .get_host(&v3)
+                .map(|h| h.state.clone()),
+            Some("blocked".to_string())
+        );
+        // submissions to it are refused now
+        let r = srv.route("POST", "/add", &format!("url=http://{v3}/x"), tok);
+        assert!(body(&r).contains("\"status\":\"blocked\""), "{}", body(&r));
+
+        // the lists read back, the Ahmia list counted, never listed
+        let b = body(&srv.route("GET", "/api/blocklist", "", tok));
+        assert!(
+            b.contains(&format!(
+                "\"host\":{{\"editable\":true,\"entries\":[\"{v3}\"]}}"
+            )),
+            "{b}"
+        );
+        assert!(
+            b.contains("\"keyword\":{\"editable\":true,\"entries\":[\"widgets\"]}"),
+            "{b}"
+        );
+        assert!(b.contains("\"host_md5_count\":1"), "{b}");
+
+        // taking the host off the list lifts its block
+        let r = srv.route(
+            "POST",
+            "/blocklist",
+            &format!("kind=host&value={v3}&op=remove"),
+            tok,
+        );
+        assert!(body(&r).contains("\"removed\":true"), "{}", body(&r));
+        assert_eq!(
+            srv.store
+                .lock()
+                .unwrap()
+                .get_host(&v3)
+                .map(|h| h.state.clone()),
+            Some("active".to_string())
+        );
+
+        // what is not an entry is refused
+        for bad in [
+            "kind=host&value=example.com",
+            "kind=keyword&value=a",
+            "kind=media&value=abc",
+            "kind=other&value=x",
+        ] {
+            assert_eq!(
+                srv.route("POST", "/blocklist", bad, tok).status,
+                400,
+                "{bad}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_admin_purge_is_not_lifted_by_the_lists() {
+        let (dir, files) = lists_dir("purge", line!());
+        let v3 = "d".repeat(56) + ".onion";
+        let srv = server_with_pages().with_admin("tok").with_blocklists(files);
+        let tok = Some("Bearer tok");
+        let _ = srv.route("POST", "/purge", &format!("host={v3}"), tok);
+        let _ = srv.route("POST", "/blocklist", &format!("kind=host&value={v3}"), tok);
+        let _ = srv.route(
+            "POST",
+            "/blocklist",
+            &format!("kind=host&value={v3}&op=remove"),
+            tok,
+        );
+        assert_eq!(
+            srv.store
+                .lock()
+                .unwrap()
+                .get_host(&v3)
+                .map(|h| h.state.clone()),
+            Some("blocked".to_string())
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // -- the write endpoints are durable ------------------------------------

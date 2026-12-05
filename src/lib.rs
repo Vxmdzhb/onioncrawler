@@ -49,6 +49,7 @@ pub mod lang;
 // it is not behind `net` — `/metrics` renders in the default build too.
 pub mod metrics;
 pub mod onion;
+pub mod pattern;
 pub mod ratelimit;
 pub mod robots;
 pub mod serve;
@@ -64,7 +65,7 @@ pub mod submit;
 // call sites read `onioncrawler::OnionHost` / `onioncrawler::canonicalize`
 // regardless of internal module grouping (which will grow as the net/store/
 // search tiers land).
-pub use abuse::{load_abuse_filter, AbuseFilter};
+pub use abuse::{load_abuse_filter, AbuseFilter, BlocklistFiles, ListKind, PatternScope};
 pub use canonical::{canonicalize, CanonicalUrl};
 #[cfg(feature = "net")]
 pub use crawler::{content_hash, CrawlConfig, Crawler, RunStats};
@@ -75,6 +76,7 @@ pub use onion::{
     find_onion_urls, is_darknet_host, is_i2p_host, is_onion_host, normalize_host, onion_version,
     DarknetHost, I2pHost, I2pKind, OnionHost, Refusal, RefusedHost,
 };
+pub use pattern::RegexSet;
 pub use ratelimit::TokenBucket;
 pub use robots::{parse_robots, RobotsRules};
 pub use serve::{RateLimits, SearchServer, ServeConfig};

@@ -224,10 +224,10 @@ impl Crawler {
         self.abuse.as_ref().is_some_and(|a| a.host_blocked(host))
     }
 
-    fn page_blocked(&self, host: &str, title: &str, text: &str) -> Option<String> {
+    fn page_blocked(&self, url: &str, host: &str, title: &str, text: &str) -> Option<String> {
         self.abuse
             .as_ref()
-            .and_then(|a| a.page_blocked(host, title, text))
+            .and_then(|a| a.page_blocked_at(url, host, title, text))
     }
 
     /// The robots rules for `host`, from the in-memory cache, then the persisted
@@ -564,7 +564,7 @@ impl Crawler {
             nofollow = nofollow || ext.meta_nofollow;
         }
 
-        if let Some(reason) = self.page_blocked(host, &ext.title, &ext.text) {
+        if let Some(reason) = self.page_blocked(url, host, &ext.title, &ext.text) {
             let mut s = self.store.lock().expect("lock");
             s.mark_done(fid);
             s.log_trap(host, url, &reason, now_secs());
