@@ -94,7 +94,8 @@ The search server lists what the crawler has, for the site's admin page
 (loopback only, like the rest of it):
 
 - `GET /api/hosts?q=&state=&sort=pages|recent|host&page=&limit=`: every
-  host, with its state, why it is blocked, its pages and errors.
+  host, with its front page's title, its state, why it is blocked, its pages
+  and errors.
 - `GET /api/pages?host=&q=&page=&limit=`: the stored pages, of one host or
   all, by URL or title.
 - `GET /api/seeds`: the lines of the crawl's seed file, and the seed rows of

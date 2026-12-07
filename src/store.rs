@@ -1494,6 +1494,23 @@ impl Store {
         out
     }
 
+    /// Each host's front-page title: the title of its stored page with the
+    /// shortest address (the root, when it was fetched).
+    #[must_use]
+    pub fn front_titles(&self) -> HashMap<&str, &str> {
+        let mut best: HashMap<&str, (&str, &str)> = HashMap::new();
+        for p in self.pages.values() {
+            let title = p.title.as_deref().unwrap_or("");
+            let e = best
+                .entry(p.host.as_str())
+                .or_insert((p.url.as_str(), title));
+            if (p.url.len(), p.url.as_str()) < (e.0.len(), e.0) {
+                *e = (p.url.as_str(), title);
+            }
+        }
+        best.into_iter().map(|(h, (_, t))| (h, t)).collect()
+    }
+
     /// The stored pages of `host` (every host when empty) whose URL or title
     /// contains `q` (any case), by URL.
     #[must_use]

@@ -2204,14 +2204,16 @@ offline. Text only; no scripts or media.</p>\
             get(params, "state").unwrap_or(""),
             get(params, "sort").unwrap_or("pages"),
         );
+        let titles = store.front_titles();
         let rows: Vec<String> = all
             .iter()
             .skip((page - 1) * limit)
             .take(limit)
             .map(|(h, r)| {
                 format!(
-                    "{{\"host\":\"{}\",\"state\":\"{}\",\"reason\":{},\"pages\":{},\"errors\":{},\"up\":{},\"last_ok\":{},\"first_seen\":{}}}",
+                    "{{\"host\":\"{}\",\"title\":\"{}\",\"state\":\"{}\",\"reason\":{},\"pages\":{},\"errors\":{},\"up\":{},\"last_ok\":{},\"first_seen\":{}}}",
                     json_str(h),
+                    json_str(titles.get(h).copied().unwrap_or("")),
                     json_str(&r.state),
                     r.trapped_reason
                         .as_deref()
@@ -4437,7 +4439,8 @@ out with escrow. Always verify the address against our mirror list.";
         // The lists.
         let hosts = get("/api/hosts?sort=host");
         assert!(
-            hosts.contains("\"total\":2") && hosts.contains("\"host\":\"a.onion\""),
+            hosts.contains("\"total\":2")
+                && hosts.contains("\"host\":\"a.onion\",\"title\":\"Widget Emporium\""),
             "{hosts}"
         );
         assert!(get("/api/hosts?q=A.ONION").contains("\"total\":1"));
