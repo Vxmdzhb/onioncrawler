@@ -58,6 +58,8 @@ pub struct SearchOpts {
     pub since: Option<f64>,
     pub until: Option<f64>,
     pub lang: Option<String>,
+    /// Only pages of this kind ([`crate::category`]).
+    pub category: Option<String>,
     pub authority_weight: f64,
     pub collapse: bool,
     pub simhash_threshold: u32,
@@ -72,6 +74,7 @@ impl Default for SearchOpts {
             since: None,
             until: None,
             lang: None,
+            category: None,
             authority_weight: 0.0,
             collapse: false,
             simhash_threshold: 3,
@@ -90,6 +93,8 @@ pub struct SearchHit {
     pub lang: Option<String>,
     pub snippet: String,
     pub rank: f64,
+    /// The page's kind, if one stands out ([`crate::category`]).
+    pub category: Option<&'static str>,
     /// With [`SearchOpts::collapse`]: the URLs of the same page on other
     /// addresses, at most [`MAX_MIRRORS`]. When the host belongs to a mirror set
     /// the site vouches for, its other vouched-for addresses come first (the
@@ -356,6 +361,7 @@ impl Store {
                     lang: d.page.lang.clone(),
                     snippet: snippet(&d.body, &terms),
                     rank: g.rank,
+                    category: page_category(d.page),
                     mirrors,
                     mirror_status: status.map(|(st, _)| st),
                     mirror_of: status
@@ -393,6 +399,7 @@ impl Store {
             since,
             until,
             lang: lang.map(str::to_string),
+            category: None,
             authority_weight: 0.0,
             collapse: false,
             simhash_threshold: 3,
@@ -437,6 +444,11 @@ impl Store {
         }
         if let Some(l) = &opts.lang {
             if p.lang.as_deref() != Some(l.as_str()) {
+                return false;
+            }
+        }
+        if let Some(c) = &opts.category {
+            if page_category(p) != Some(c.as_str()) {
                 return false;
             }
         }
@@ -641,6 +653,14 @@ fn top_n(counts: HashMap<String, usize>, top: usize) -> Vec<(String, usize)> {
     v
 }
 
+fn page_category(p: &super::PageRow) -> Option<&'static str> {
+    crate::category::of(
+        p.title.as_deref().unwrap_or(""),
+        &p.url,
+        p.body.as_deref().unwrap_or(""),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,6 +750,57 @@ mod tests {
         assert_eq!(s.search("", &SearchOpts::default()).total, 0);
         assert_eq!(s.search("   ", &SearchOpts::default()).total, 0);
         assert_eq!(s.search("!!! ---", &SearchOpts::default()).total, 0);
+    }
+
+    #[test]
+    fn filters_by_the_kind_of_site() {
+        let mut s = Store::new();
+        sp(
+            &mut s,
+            "http://f.onion/forum/1",
+            "f.onion",
+            "Widget forum topics",
+            "widget talk, 3 replies",
+        );
+        sp(
+            &mut s,
+            "http://w.onion/wiki/Widget",
+            "w.onion",
+            "Widget wiki",
+            "widget article",
+        );
+        sp(
+            &mut s,
+            "http://p.onion/notes",
+            "p.onion",
+            "Notes",
+            "a widget",
+        );
+        let only = |c: &str| {
+            let r = s.search(
+                "widget",
+                &SearchOpts {
+                    category: Some(c.to_string()),
+                    ..SearchOpts::default()
+                },
+            );
+            r.hits
+                .iter()
+                .map(|h| (h.url.clone(), h.category))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            only("forum"),
+            [("http://f.onion/forum/1".to_string(), Some("forum"))]
+        );
+        assert_eq!(
+            only("wiki"),
+            [("http://w.onion/wiki/Widget".to_string(), Some("wiki"))]
+        );
+        assert!(only("market").is_empty());
+        let all = s.search("widget", &SearchOpts::default());
+        assert_eq!(all.total, 3);
+        assert!(all.hits.iter().any(|h| h.category.is_none()));
     }
 
     #[test]

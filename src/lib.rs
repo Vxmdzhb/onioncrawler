@@ -25,6 +25,7 @@
 
 pub mod abuse;
 pub mod canonical;
+pub mod category;
 pub mod entities;
 pub mod extract;
 

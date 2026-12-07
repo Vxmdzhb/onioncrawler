@@ -34,6 +34,14 @@ likely phishing **clone**.
   own) by pinning its real root.
 - `crawl --no-mirror-lists` turns the `/mirrors.txt` fetch off.
 
+## Kinds of site
+
+Each result says what kind of site it looks like (`category` in
+`/api/search`): forum, market, wiki, mail, search, blog or chat, or nothing
+when no kind stands out. It is guessed from the words of the page's title
+(3 points each), its address (2) and the first 2000 bytes of its text (1, at
+most 3 a word); the best kind needs 3 points. `?cat=forum` keeps one kind.
+
 ## Abuse lists
 
 The crawler drops a page on a listed host, a page with a listed keyword in

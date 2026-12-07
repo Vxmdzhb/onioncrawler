@@ -474,6 +474,8 @@ fn layout(title: &str, body: &str) -> String {
 struct Filters {
     host: String,
     lang: String,
+    /// `?cat=`: one of [`crate::category::ALL`], anything else ignored.
+    cat: String,
     since_s: String,
     until_s: String,
     since: Option<f64>,
@@ -496,6 +498,9 @@ impl Filters {
         Filters {
             host: s("host").to_lowercase(),
             lang: s("lang").to_lowercase(),
+            cat: Some(s("cat").to_lowercase())
+                .filter(|c| crate::category::ALL.contains(&c.as_str()))
+                .unwrap_or_default(),
             since: parse_date(&since_s, false),
             until: parse_date(&until_s, true),
             since_s,
@@ -526,6 +531,7 @@ impl Filters {
         for (k, v) in [
             ("host", &self.host),
             ("lang", &self.lang),
+            ("cat", &self.cat),
             ("since", &self.since_s),
             ("until", &self.until_s),
         ] {
@@ -1245,6 +1251,7 @@ impl SearchServer {
             since: f.since,
             until: f.until,
             lang: Filters::opt(&f.lang),
+            category: Filters::opt(&f.cat),
             authority_weight: get(params, "authority")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.0),
@@ -1329,13 +1336,14 @@ This index serves .onion pages only.</p>",
                 .map(|m| format!("\"{}\"", json_str(m)))
                 .collect();
             items.push(format!(
-                "{{\"url\":\"{}\",\"title\":{},\"host\":\"{}\",\"lang\":{},\"snippet\":\"{}\",\"rank\":{},\"fetched_at\":{},\"last_seen\":{},\"mirrors\":[{}],\"mirror_status\":{},\"mirror_of\":{},\"clones\":[{}]}}",
+                "{{\"url\":\"{}\",\"title\":{},\"host\":\"{}\",\"lang\":{},\"snippet\":\"{}\",\"rank\":{},\"category\":{},\"fetched_at\":{},\"last_seen\":{},\"mirrors\":[{}],\"mirror_status\":{},\"mirror_of\":{},\"clones\":[{}]}}",
                 json_str(&h.url),
                 h.title.as_ref().map(|t| format!("\"{}\"", json_str(t))).unwrap_or_else(|| "null".to_string()),
                 json_str(&h.host),
                 h.lang.as_ref().map(|l| format!("\"{}\"", json_str(l))).unwrap_or_else(|| "null".to_string()),
                 json_str(&h.snippet),
                 h.rank,
+                h.category.map(|c| format!("\"{c}\"")).unwrap_or_else(|| "null".to_string()),
                 opt_num(h.fetched_at),
                 opt_num(h.last_seen),
                 mirrors.join(","),
@@ -2985,6 +2993,7 @@ placeholder='search indexed .onion pages' autofocus>\
         let f = Filters {
             host: "x.onion".to_string(),
             lang: "en".to_string(),
+            cat: String::new(),
             since_s: "2024-01-02".to_string(),
             until_s: "2024-03-04".to_string(),
             since: None,
