@@ -48,6 +48,10 @@ pub const STATE_ACTIVE: &str = "active";
 /// also never stored, `dead` hosts are demoted by aging).
 pub const HIDDEN_STATES: [&str; 2] = ["blocked", "dead"];
 
+/// Why a host is blocked or a page's frontier row settled when the admin took
+/// it out (Admin → Engines); taking it off the list lifts exactly these.
+pub const REASON_ADMIN_REMOVED: &str = "admin-removed";
+
 /// One row of the `hosts` table: politeness, robots, counters, liveness and the
 /// PageRank authority score for a single onion host.
 #[derive(Clone, Debug, PartialEq)]
@@ -1359,6 +1363,175 @@ impl Store {
             n,
             urls.into_iter().take(sample).map(str::to_string).collect(),
         )
+    }
+
+    // ------------------------------------------------- the admin's removals
+    /// Apply the admin's removal list (`<db>.removed`, see [`crate::removed`]):
+    /// every listed host is deleted from the index and blocked with the reason
+    /// `admin-removed`, every listed page is deleted and its frontier row
+    /// settled as an error so neither a link nor a recrawl fetches it again.
+    /// What has left the list since comes back: a host blocked for being on it
+    /// is active again, a page's row is queued again. Returns the pages
+    /// deleted.
+    pub fn apply_removals(
+        &mut self,
+        hosts: &std::collections::BTreeSet<String>,
+        urls: &std::collections::BTreeSet<String>,
+        now: f64,
+    ) -> usize {
+        // Lifted first, so a host listed again is blocked again below.
+        for (host, row) in &mut self.hosts {
+            if row.state == "blocked"
+                && row.trapped_reason.as_deref() == Some(REASON_ADMIN_REMOVED)
+                && !hosts.contains(host)
+            {
+                row.state = STATE_ACTIVE.to_string();
+                row.trapped_reason = None;
+            }
+        }
+        for r in self.frontier.values_mut() {
+            if r.status == "error"
+                && r.last_error.as_deref() == Some(REASON_ADMIN_REMOVED)
+                && !urls.contains(&r.url)
+            {
+                r.status = "queued".to_string();
+                r.last_error = None;
+                r.lease_expires = 0.0;
+            }
+        }
+        let ids: Vec<i64> = self
+            .pages
+            .values()
+            .filter(|p| hosts.contains(&p.host) || urls.contains(&p.url))
+            .map(|p| p.id)
+            .collect();
+        for pid in &ids {
+            if let Some(p) = self.pages.remove(pid) {
+                self.pages_by_url.remove(&p.url);
+            }
+            self.entities.remove(pid);
+        }
+        for host in hosts {
+            let row = self
+                .hosts
+                .entry(host.clone())
+                .or_insert_with(|| HostRow::seen(now));
+            // An admin purge or a list block already keeps it out.
+            if row.state != "blocked" {
+                row.state = "blocked".to_string();
+                row.trapped_reason = Some(REASON_ADMIN_REMOVED.to_string());
+            }
+        }
+        for r in self.frontier.values_mut() {
+            let gone = urls.contains(&r.url)
+                || (hosts.contains(&r.host) && (r.status == "queued" || r.status == "leased"));
+            if gone && r.last_error.as_deref() != Some(REASON_ADMIN_REMOVED) {
+                r.status = "error".to_string();
+                r.last_error = Some(REASON_ADMIN_REMOVED.to_string());
+            }
+        }
+        // A listed page the frontier never had: a row that says so, so a
+        // link found later doesn't queue it.
+        for url in urls {
+            if self.frontier_by_url.contains_key(url) {
+                continue;
+            }
+            let Some(canon) = crate::canonical::canonicalize(url, None, true, true) else {
+                continue;
+            };
+            let id = self.next_frontier_id;
+            self.next_frontier_id += 1;
+            self.frontier.insert(
+                id,
+                FrontierRow {
+                    id,
+                    url: url.clone(),
+                    host: canon.host,
+                    depth: 0,
+                    status: "error".to_string(),
+                    priority: 0,
+                    template: None,
+                    skeleton: None,
+                    enqueued_at: Some(now),
+                    lease_expires: 0.0,
+                    tries: 0,
+                    last_error: Some(REASON_ADMIN_REMOVED.to_string()),
+                },
+            );
+            self.frontier_by_url.insert(url.clone(), id);
+        }
+        if !ids.is_empty() || !hosts.is_empty() {
+            self.compute_mirror_sets();
+        }
+        ids.len()
+    }
+
+    // -------------------------------------------------- the admin's lists
+    /// The hosts, for the admin's list: those whose name contains `q` (any
+    /// case) and, with `state`, in that state; sorted by `sort` (`pages`, the
+    /// most first; `recent`, the last fetched first; else by name).
+    #[must_use]
+    pub fn list_hosts(&self, q: &str, state: &str, sort: &str) -> Vec<(&str, &HostRow)> {
+        let q = q.trim().to_ascii_lowercase();
+        let mut out: Vec<(&str, &HostRow)> = self
+            .hosts
+            .iter()
+            .filter(|(h, row)| {
+                (q.is_empty() || h.contains(&q)) && (state.is_empty() || row.state == state)
+            })
+            .map(|(h, row)| (h.as_str(), row))
+            .collect();
+        match sort {
+            "pages" => out.sort_by(|a, b| b.1.pages_count.cmp(&a.1.pages_count).then(a.0.cmp(b.0))),
+            "recent" => out.sort_by(|a, b| {
+                b.1.last_ok
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.1.last_ok.unwrap_or(0.0))
+                    .then(a.0.cmp(b.0))
+            }),
+            _ => out.sort_by(|a, b| a.0.cmp(b.0)),
+        }
+        out
+    }
+
+    /// The stored pages of `host` (every host when empty) whose URL or title
+    /// contains `q` (any case), by URL.
+    #[must_use]
+    pub fn list_pages(&self, host: &str, q: &str) -> Vec<&PageRow> {
+        let host = if host.trim().is_empty() {
+            String::new()
+        } else {
+            normalize_host(host)
+        };
+        let q = q.trim().to_lowercase();
+        let mut out: Vec<&PageRow> = self
+            .pages
+            .values()
+            .filter(|p| host.is_empty() || p.host == host)
+            .filter(|p| {
+                q.is_empty()
+                    || p.url.to_lowercase().contains(&q)
+                    || p.title
+                        .as_deref()
+                        .is_some_and(|t| t.to_lowercase().contains(&q))
+            })
+            .collect();
+        out.sort_by(|a, b| a.url.cmp(&b.url));
+        out
+    }
+
+    /// The frontier's seed rows (depth 0: what a seed file, `/add` or the
+    /// admin queued), the newest first.
+    #[must_use]
+    pub fn seed_rows(&self) -> Vec<&FrontierRow> {
+        let mut out: Vec<&FrontierRow> = self.frontier.values().filter(|r| r.depth == 0).collect();
+        out.sort_by(|a, b| {
+            b.enqueued_at
+                .unwrap_or(0.0)
+                .total_cmp(&a.enqueued_at.unwrap_or(0.0))
+                .then(a.url.cmp(&b.url))
+        });
+        out
     }
 
     // ---------------------------------------------------------------- stats

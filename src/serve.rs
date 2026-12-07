@@ -84,6 +84,9 @@ pub struct ServeConfig {
     pub store_path: Option<String>,
     /// Per-client request limits ([`RateLimits`]).
     pub rate_limits: RateLimits,
+    /// The crawl's seed file (`crawl --seeds`), which `GET /api/seeds` lists
+    /// and `POST /seeds/add` / `/seeds/remove` edit. `None`: no seed file.
+    pub seeds_file: Option<String>,
 }
 
 /// The trap budgets a public (unauthenticated) `POST /add` is admitted under:
@@ -126,6 +129,7 @@ impl Default for ServeConfig {
             recrawl_interval: 0.0,
             store_path: None,
             rate_limits: RateLimits::default(),
+            seeds_file: None,
         }
     }
 }
@@ -375,6 +379,14 @@ fn get<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.as_str())
+}
+
+/// `page` (1–10 000) and `limit` (1–200, 50 by default) of an admin listing.
+fn paging(params: &[(String, String)]) -> (usize, usize) {
+    (
+        clamp_usize(get(params, "page"), 1, 1, 10_000),
+        clamp_usize(get(params, "limit"), 50, 1, 200),
+    )
 }
 
 fn clamp_usize(v: Option<&str>, default: usize, min: usize, max: usize) -> usize {
@@ -857,6 +869,8 @@ pub struct SearchServer {
     /// `now - last` negative, which *removes* tokens from every bucket.
     started: Instant,
     publication: crawlcore::storefile::SnapshotReader,
+    /// The `<db>.removed` text last applied to the store in memory.
+    removed_rev: Arc<Mutex<String>>,
 }
 
 impl std::fmt::Debug for SearchServer {
@@ -887,6 +901,7 @@ impl SearchServer {
             config,
             started: Instant::now(),
             publication: Default::default(),
+            removed_rev: Arc::default(),
         }
     }
 
@@ -960,10 +975,21 @@ impl SearchServer {
 
     fn refresh(&self, store: &mut Store) -> std::io::Result<()> {
         if let Some(path) = &self.config.store_path {
+            let replaced = std::cell::Cell::new(false);
             self.publication.refresh(path, store, |p| {
+                replaced.set(true);
                 Store::restore(&std::fs::read(p)?)
                     .ok_or_else(|| std::io::Error::other("invalid store snapshot"))
             })?;
+            // The admin's removals hold in every answer at once, also in a
+            // snapshot a crawl saved before it took them in.
+            let text = crate::removed::read_text(path);
+            let mut applied = self.removed_rev.lock().expect("removed lock");
+            if replaced.get() || *applied != text {
+                let list = crate::removed::Removed::parse(&text);
+                store.apply_removals(&list.hosts, &list.urls, now_secs());
+                *applied = text;
+            }
         }
         Ok(())
     }
@@ -1154,6 +1180,10 @@ impl SearchServer {
                 "/mirrors/pin" => self.do_pin(&params, body, auth),
                 "/blocklist" => self.do_blocklist(&params, body, auth),
                 "/recrawl" => self.do_recrawl(auth),
+                "/remove" => self.do_removed(&params, body, auth, true),
+                "/allow" => self.do_removed(&params, body, auth, false),
+                "/seeds/add" => self.do_seed_file(&params, body, auth, true),
+                "/seeds/remove" => self.do_seed_file(&params, body, auth, false),
                 _ => Resp::json(404, "{\"error\":\"not found\"}".to_string()),
             };
         }
@@ -1181,6 +1211,10 @@ impl SearchServer {
             "/mirrors" => self.html_mirrors(&params),
             "/api/mirrors" => self.api_mirrors(&params),
             "/api/mirror-sets" => self.api_mirror_sets(&params),
+            "/api/hosts" => self.api_hosts(&params),
+            "/api/pages" => self.api_pages(&params),
+            "/api/seeds" => self.api_seeds(&params),
+            "/api/removed" => self.api_removed(),
             "/health" => self.health(),
             "/metrics" => self.metrics(),
             "/robots.txt" => Resp::text(200, "text/plain; charset=utf-8", ROBOTS.to_string()),
@@ -2038,6 +2072,269 @@ offline. Text only; no scripts or media.</p>\
                 "{{\"total\":{},\"sets\":[{}]}}",
                 chosen.len(),
                 items.join(",")
+            ),
+        )
+    }
+
+    // ------------------------------------------- the admin's lists and edits
+
+    /// `POST /remove?host=|url=` (`allow` false: `POST /allow`): put a host or
+    /// a page on the admin's removal list (`<db>.removed`), or take it off.
+    /// Behind the admin token. Unlike `/purge` it needs no store: it holds at
+    /// once in every answer and the crawl applies it, running or not.
+    fn do_removed(
+        &self,
+        params: &[(String, String)],
+        body: &str,
+        auth: Option<&str>,
+        remove: bool,
+    ) -> Resp {
+        if !self.admin_ok(auth) {
+            return self.auth_error();
+        }
+        let Some(db) = self.config.store_path.as_deref() else {
+            return Resp::json(404, "{\"error\":\"no store on disk\"}".into());
+        };
+        let form = parse_qsl(body, true);
+        let pick = |k: &str| {
+            form.iter()
+                .chain(params.iter())
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+        };
+        let (kind, value) = match (pick("host"), pick("url")) {
+            (Some(h), None) => (crate::removed::Kind::Host, h),
+            (None, Some(u)) => (crate::removed::Kind::Url, u),
+            _ => return Resp::json(400, "{\"error\":\"need one host or url\"}".into()),
+        };
+        // One edit at a time: the store mutex orders them in this process.
+        let mut store = self.store.lock().expect("store lock");
+        let mut list = crate::removed::load(db);
+        let changed = if remove {
+            if !list.add(kind, &value) {
+                return Resp::json(400, "{\"error\":\"not an onion host or address\"}".into());
+            }
+            true
+        } else {
+            list.remove(kind, &value)
+        };
+        if changed {
+            if let Err(e) = crate::removed::save(db, &list) {
+                let code = if e.kind() == std::io::ErrorKind::InvalidData {
+                    413
+                } else {
+                    500
+                };
+                return Resp::json(
+                    code,
+                    format!("{{\"error\":\"{}\"}}", json_str(&e.to_string())),
+                );
+            }
+        }
+        let before = store.page_count();
+        let _ = self.refresh(&mut store);
+        let pages_removed = before.saturating_sub(store.page_count());
+        Resp::json(
+            200,
+            format!("{{\"changed\":{changed},\"pages_removed\":{pages_removed}}}"),
+        )
+    }
+
+    /// `POST /seeds/add?url=` / `/seeds/remove?url=`: edit the crawl's seed
+    /// file. Held to the same rule as `/add`: the admin token, or public
+    /// submission on. Adding also queues the URL now, as `/add` does.
+    fn do_seed_file(
+        &self,
+        params: &[(String, String)],
+        body: &str,
+        auth: Option<&str>,
+        add: bool,
+    ) -> Resp {
+        if !self.admin_ok(auth) && !self.config.allow_public_submit {
+            return self.auth_error();
+        }
+        let Some(path) = self.config.seeds_file.as_deref() else {
+            return Resp::json(404, "{\"error\":\"no seed file\"}".into());
+        };
+        let form = parse_qsl(body, true);
+        let Some(url) = form
+            .iter()
+            .chain(params.iter())
+            .find(|(k, _)| k == "url")
+            .map(|(_, v)| v.clone())
+        else {
+            return Resp::json(400, "{\"error\":\"no url provided\"}".into());
+        };
+        let path = std::path::Path::new(path);
+        let edit = if add {
+            crate::seedfile::add(path, &url, self.config.allow_i2p)
+        } else {
+            crate::seedfile::remove(path, &url, self.config.allow_i2p)
+        };
+        match edit {
+            Ok(crate::seedfile::Edit::Invalid) => {
+                Resp::json(400, "{\"error\":\"not an onion address\"}".into())
+            }
+            Ok(crate::seedfile::Edit::TooBig) => Resp::json(
+                413,
+                "{\"error\":\"the seed file is too big to edit here\"}".into(),
+            ),
+            Ok(e) => {
+                let changed = e == crate::seedfile::Edit::Done;
+                if add && changed {
+                    // Queue it now too; a busy store puts it in the inbox.
+                    let _ = self.do_add(&[("url".to_string(), url)], "", auth);
+                }
+                Resp::json(200, format!("{{\"changed\":{changed}}}"))
+            }
+            Err(e) => Resp::json(
+                500,
+                format!("{{\"error\":\"{}\"}}", json_str(&e.to_string())),
+            ),
+        }
+    }
+
+    /// `GET /api/hosts?q=&state=&sort=pages|recent|host&page=&limit=`: every
+    /// host the crawler knows, for the admin page.
+    fn api_hosts(&self, params: &[(String, String)]) -> Resp {
+        let (page, limit) = paging(params);
+        let store = self.store.lock().expect("store lock");
+        let all = store.list_hosts(
+            get(params, "q").unwrap_or(""),
+            get(params, "state").unwrap_or(""),
+            get(params, "sort").unwrap_or("pages"),
+        );
+        let rows: Vec<String> = all
+            .iter()
+            .skip((page - 1) * limit)
+            .take(limit)
+            .map(|(h, r)| {
+                format!(
+                    "{{\"host\":\"{}\",\"state\":\"{}\",\"reason\":{},\"pages\":{},\"errors\":{},\"up\":{},\"last_ok\":{},\"first_seen\":{}}}",
+                    json_str(h),
+                    json_str(&r.state),
+                    r.trapped_reason
+                        .as_deref()
+                        .map_or_else(|| "null".to_string(), |t| format!("\"{}\"", json_str(t))),
+                    r.pages_count,
+                    r.error_count,
+                    r.up,
+                    opt_num(r.last_ok),
+                    opt_num(r.first_seen),
+                )
+            })
+            .collect();
+        Resp::json(
+            200,
+            format!(
+                "{{\"total\":{},\"page\":{page},\"limit\":{limit},\"hosts\":[{}]}}",
+                all.len(),
+                rows.join(",")
+            ),
+        )
+    }
+
+    /// `GET /api/pages?host=&q=&page=&limit=`: the stored pages, of one host
+    /// or all, for the admin page.
+    fn api_pages(&self, params: &[(String, String)]) -> Resp {
+        let (page, limit) = paging(params);
+        let store = self.store.lock().expect("store lock");
+        let all = store.list_pages(
+            get(params, "host").unwrap_or(""),
+            get(params, "q").unwrap_or(""),
+        );
+        let rows: Vec<String> = all
+            .iter()
+            .skip((page - 1) * limit)
+            .take(limit)
+            .map(|p| {
+                format!(
+                    "{{\"url\":\"{}\",\"host\":\"{}\",\"title\":{},\"fetched_at\":{},\"status\":{}}}",
+                    json_str(&p.url),
+                    json_str(&p.host),
+                    p.title
+                        .as_deref()
+                        .map_or_else(|| "null".to_string(), |t| format!("\"{}\"", json_str(t))),
+                    opt_num(p.fetched_at),
+                    p.http_status.map_or_else(|| "null".to_string(), |s| s.to_string()),
+                )
+            })
+            .collect();
+        Resp::json(
+            200,
+            format!(
+                "{{\"total\":{},\"page\":{page},\"limit\":{limit},\"pages\":[{}]}}",
+                all.len(),
+                rows.join(",")
+            ),
+        )
+    }
+
+    /// `GET /api/seeds?page=&limit=`: the seed file's lines, and the
+    /// frontier's seed rows (what was queued, and how it went).
+    fn api_seeds(&self, params: &[(String, String)]) -> Resp {
+        let (page, limit) = paging(params);
+        let file: Vec<String> = self
+            .config
+            .seeds_file
+            .as_deref()
+            .map(|p| crate::seedfile::list(std::path::Path::new(p)))
+            .unwrap_or_default();
+        let store = self.store.lock().expect("store lock");
+        let rows = store.seed_rows();
+        let queued: Vec<String> = rows
+            .iter()
+            .skip((page - 1) * limit)
+            .take(limit)
+            .map(|r| {
+                format!(
+                    "{{\"url\":\"{}\",\"host\":\"{}\",\"status\":\"{}\",\"error\":{},\"enqueued_at\":{}}}",
+                    json_str(&r.url),
+                    json_str(&r.host),
+                    json_str(&r.status),
+                    r.last_error
+                        .as_deref()
+                        .map_or_else(|| "null".to_string(), |t| format!("\"{}\"", json_str(t))),
+                    opt_num(r.enqueued_at),
+                )
+            })
+            .collect();
+        let lines: Vec<String> = file
+            .iter()
+            .map(|l| format!("\"{}\"", json_str(l)))
+            .collect();
+        Resp::json(
+            200,
+            format!(
+                "{{\"file\":{},\"seeds\":[{}],\"queued_total\":{},\"page\":{page},\"limit\":{limit},\"queued\":[{}]}}",
+                self.config.seeds_file.is_some(),
+                lines.join(","),
+                rows.len(),
+                queued.join(",")
+            ),
+        )
+    }
+
+    /// `GET /api/removed`: the admin's removal list.
+    fn api_removed(&self) -> Resp {
+        let list = self
+            .config
+            .store_path
+            .as_deref()
+            .map(crate::removed::load)
+            .unwrap_or_default();
+        let q = |set: &std::collections::BTreeSet<String>| {
+            set.iter()
+                .map(|v| format!("\"{}\"", json_str(v)))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        Resp::json(
+            200,
+            format!(
+                "{{\"hosts\":[{}],\"urls\":[{}]}}",
+                q(&list.hosts),
+                q(&list.urls)
             ),
         )
     }
@@ -4094,5 +4391,136 @@ out with escrow. Always verify the address against our mirror list.";
         assert!(j.contains("\"clones\":0") && !j.contains(&d), "{j}");
         let s = body(&srv.route("GET", "/api/search?q=escrow+market", "", None));
         assert!(s.contains("\"clones\":[]"), "{s}");
+    }
+
+    #[test]
+    fn the_admin_lists_the_index_and_takes_hosts_and_pages_out() {
+        let path = tmp_db("removed", line!());
+        let dir = path.parent().unwrap().join(format!("seeds-{}", line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seeds = dir.join("seeds.txt");
+        std::fs::write(&seeds, "# mine\n").unwrap();
+        let v3 = format!("{}xy.onion", host_stem());
+        let srv = server_with_pages()
+            .with_config(ServeConfig {
+                admin_token: "tok".into(),
+                allow_public_submit: true,
+                seeds_file: Some(seeds.to_string_lossy().into_owned()),
+                ..ServeConfig::default()
+            })
+            .with_store_path(path.to_str().unwrap());
+        {
+            let mut s = srv.store.lock().unwrap();
+            s.ensure_host(&v3, 1.0);
+            for (n, t) in [(1, "Widget forum"), (2, "Widget market")] {
+                s.store_page(
+                    &format!("http://{v3}/{n}"),
+                    &v3,
+                    Some(t),
+                    Some("widgets"),
+                    Some(&format!("v{n}")),
+                    Some(200),
+                    Some("text/html"),
+                    None,
+                    20.0,
+                    false,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            std::fs::write(&path, s.snapshot()).unwrap();
+        }
+        let tok = Some("Bearer tok");
+        let get = |t: &str| body(&srv.route("GET", t, "", None));
+
+        // The lists.
+        let hosts = get("/api/hosts?sort=host");
+        assert!(
+            hosts.contains("\"total\":2") && hosts.contains("\"host\":\"a.onion\""),
+            "{hosts}"
+        );
+        assert!(get("/api/hosts?q=A.ONION").contains("\"total\":1"));
+        let pages = get(&format!("/api/pages?host={v3}"));
+        assert!(
+            pages.contains("\"total\":2") && pages.contains("Widget market"),
+            "{pages}"
+        );
+        assert!(get("/api/pages?q=about").contains("\"total\":1"));
+        assert!(get("/api/pages?limit=1&page=2").contains("\"page\":2,\"limit\":1"));
+
+        // The seed file: listed, added to (and queued), taken from.
+        let r = srv.route("POST", "/seeds/add", &format!("url=http://{v3}/"), None);
+        assert_eq!(body(&r), "{\"changed\":true}");
+        assert_eq!(
+            srv.route("POST", "/seeds/add", "url=https://example.com/", None)
+                .status,
+            400
+        );
+        let listed = get("/api/seeds");
+        assert!(
+            listed.contains(&format!("\"seeds\":[\"http://{v3}/\"]")),
+            "{listed}"
+        );
+        assert!(listed.contains("\"queued_total\":1"), "{listed}");
+        assert_eq!(
+            body(&srv.route(
+                "POST",
+                "/seeds/remove",
+                &format!("url=http://{}/", v3.to_uppercase()),
+                None
+            )),
+            "{\"changed\":true}"
+        );
+        assert_eq!(std::fs::read_to_string(&seeds).unwrap(), "# mine\n");
+
+        // Removals need the token, and hold at once.
+        assert_eq!(
+            srv.route("POST", "/remove", "host=a.onion", None).status,
+            401
+        );
+        assert_eq!(
+            srv.route("POST", "/remove", "host=example.com", tok).status,
+            400
+        );
+        let r = srv.route("POST", "/remove", "host=a.onion", tok);
+        assert_eq!(body(&r), "{\"changed\":true,\"pages_removed\":2}");
+        let r = srv.route("POST", "/remove", &format!("url=http://{v3}/2"), tok);
+        assert_eq!(body(&r), "{\"changed\":true,\"pages_removed\":1}");
+        let pages = get("/api/pages");
+        assert!(
+            pages.contains("\"total\":1") && pages.contains("Widget forum"),
+            "{pages}"
+        );
+        assert!(get("/api/search?q=widget").contains("\"total\":1"));
+        assert_eq!(
+            get("/api/removed"),
+            format!("{{\"hosts\":[\"a.onion\"],\"urls\":[\"http://{v3}/2\"]}}")
+        );
+        assert!(get("/api/hosts?state=blocked").contains("\"reason\":\"admin-removed\""));
+
+        // A snapshot saved before the crawl took them in still answers without them.
+        {
+            let s = server_with_pages().store.lock().unwrap().clone();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&path, s.snapshot()).unwrap();
+        }
+        assert!(
+            get("/api/search?q=widget").contains("\"total\":0"),
+            "{}",
+            get("/api/search?q=widget")
+        );
+
+        // Allowed again: off the list, and the host is crawlable again.
+        let r = srv.route("POST", "/allow", "host=a.onion", tok);
+        assert_eq!(body(&r), "{\"changed\":true,\"pages_removed\":0}");
+        assert!(get("/api/hosts?q=a.onion").contains("\"state\":\"active\""));
+        assert_eq!(
+            get("/api/removed"),
+            format!("{{\"hosts\":[],\"urls\":[\"http://{v3}/2\"]}}")
+        );
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(crate::removed::path_for(path.to_str().unwrap())).ok();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -162,6 +162,9 @@ struct SearchArgs {
     enable_i2p: bool,
     admin_token: Option<String>,
     allow_public_submit: bool,
+    /// The crawl's seed file, which the admin page lists and edits; by
+    /// default `seeds.txt` beside the store, when there is one.
+    seeds_file: Option<String>,
     /// The OpenSearch descriptor's base URL. Python derives it internally; the
     /// Rust [`SearchServer`] takes it explicitly.
     base_url: Option<String>,
@@ -598,6 +601,7 @@ fn parse_search(toks: &[String]) -> Result<SearchArgs, CliError> {
         enable_i2p: false,
         admin_token: None,
         allow_public_submit: false,
+        seeds_file: None,
         base_url: None,
         read_rate: RateLimits::default().read_rate,
         read_burst: RateLimits::default().read_burst,
@@ -645,6 +649,10 @@ fn parse_search(toks: &[String]) -> Result<SearchArgs, CliError> {
                 a.admin_token = Some(token);
             }
             "--allow-public-submit" => a.allow_public_submit = true,
+            "--seeds-file" => {
+                i += 1;
+                a.seeds_file = Some(need(toks, i, "--seeds-file")?.to_string());
+            }
             "--base-url" => {
                 i += 1;
                 a.base_url = Some(need(toks, i, "--base-url")?.to_string());
@@ -1342,6 +1350,10 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
     // loop saves the store every `--checkpoint` seconds, so the search
     // server shows what has been crawled so far instead of waiting for the
     // end of a run that may take hours.
+    // The admin's removals (`<db>.removed`, written by `search`): applied now,
+    // and again whenever the list changes while the crawl runs.
+    let removals = Arc::new(Mutex::new(String::new()));
+    take_removals(&store, &a.db, &removals);
     let inbox = Inbox::for_store(&a.db);
     let inbox_end = inbox.clone();
     let queued = take_inbox(&store, &inbox, &abuse, a.allow_v2, a.enable_i2p);
@@ -1353,6 +1365,7 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
     }
     let background = {
         let (store, abuse, db) = (store.clone(), abuse.clone(), a.db.clone());
+        let removals = removals.clone();
         let (allow_v2, allow_i2p) = (a.allow_v2, a.enable_i2p);
         let every = (a.checkpoint > 0.0).then(|| std::time::Duration::from_secs_f64(a.checkpoint));
         tokio::spawn(async move {
@@ -1363,6 +1376,7 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
                 if n > 0 {
                     println!("[crawl] took {n} queued seed(s) from the inbox");
                 }
+                take_removals(&store, &db, &removals);
                 if every.is_some_and(|e| last_save.elapsed() >= e) {
                     let guard = store
                         .lock()
@@ -1392,6 +1406,7 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
     background.abort();
     let _ = background.await;
     let dt = t0.elapsed().as_secs_f64();
+    take_removals(&store, &a.db, &removals);
 
     let guard = store
         .lock()
@@ -1407,6 +1422,27 @@ async fn run_crawl(a: CrawlArgs) -> ExitCode {
         guard.trapped_hosts().len()
     );
     ExitCode::from(0)
+}
+
+/// Apply the admin's removal list to the crawl's store when it has changed
+/// since `applied` (the text last applied). The crawl holds the writer lease.
+fn take_removals(store: &Mutex<Store>, db: &str, applied: &Mutex<String>) {
+    let text = crate::removed::read_text(db);
+    let mut last = applied
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *last == text {
+        return;
+    }
+    let list = crate::removed::Removed::parse(&text);
+    let gone = store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .apply_removals(&list.hosts, &list.urls, now_secs());
+    if gone > 0 {
+        println!("[crawl] removed {gone} page(s) the admin took out");
+    }
+    *last = text;
 }
 
 /// Put the inbox's seeds into the crawl's store, a public one held to the
@@ -1488,6 +1524,12 @@ async fn run_search(a: SearchArgs) -> ExitCode {
             // only this process's memory and the next `search --db` would serve
             // every purged page again, un-blocked.
             store_path: Some(a.db.clone()),
+            seeds_file: a.seeds_file.clone().or_else(|| {
+                let beside = Path::new(&a.db).with_file_name("seeds.txt");
+                beside
+                    .is_file()
+                    .then(|| beside.to_string_lossy().into_owned())
+            }),
             rate_limits: RateLimits {
                 read_rate: a.read_rate,
                 read_burst: a.read_burst,

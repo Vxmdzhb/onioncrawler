@@ -88,6 +88,30 @@ admin token:
 The file is rewritten atomically and keeps its comments. A running crawl
 keeps the lists it started with; the next run reads the new ones.
 
+## What the admin sees and takes out
+
+The search server lists what the crawler has, for the site's admin page
+(loopback only, like the rest of it):
+
+- `GET /api/hosts?q=&state=&sort=pages|recent|host&page=&limit=`: every
+  host, with its state, why it is blocked, its pages and errors.
+- `GET /api/pages?host=&q=&page=&limit=`: the stored pages, of one host or
+  all, by URL or title.
+- `GET /api/seeds`: the lines of the crawl's seed file, and the seed rows of
+  the frontier with how each went. `POST /seeds/add?url=` adds a line (and
+  queues the URL now), `POST /seeds/remove?url=` takes it out; both under the
+  same rule as `/add`. The seed file is `--seeds-file`, or `seeds.txt` beside
+  the store.
+- Behind the admin token, `POST /remove` with `host=` or `url=` takes a host
+  (its pages, and it is never crawled again) or one page out, and
+  `POST /allow` puts it back. `GET /api/removed` lists them.
+
+Removals are kept beside the store in `<db>.removed`, one `host …` or
+`url …` per line. The search server drops them from its answers at once; the
+crawl reads the file as it starts and every few seconds while it runs, and
+deletes them from the store it saves. So, unlike `/purge`, a removal never
+waits for a running crawl to end.
+
 ## History
 
 This repository was split out of https://github.com/Vxmdzhb/astrx-suite with the full history of its files, each followed back through its renames. The cross-check goldens are explained in [GOLDENS.md](GOLDENS.md).
