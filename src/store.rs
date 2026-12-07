@@ -48,6 +48,21 @@ pub const STATE_ACTIVE: &str = "active";
 /// also never stored, `dead` hosts are demoted by aging).
 pub const HIDDEN_STATES: [&str; 2] = ["blocked", "dead"];
 
+/// A host as the admin's list shows it ([`Store::list_hosts`]).
+#[derive(Debug)]
+pub struct HostListing<'a> {
+    /// The host.
+    pub host: &'a str,
+    /// Its row.
+    pub row: &'a HostRow,
+    /// The pages of it stored now (the row's `pages_count` counts every page
+    /// ever stored, removed and replaced ones included).
+    pub pages: usize,
+    /// The title of its front page: of its titled stored page with the
+    /// shortest address; empty when none of its stored pages has a title.
+    pub title: &'a str,
+}
+
 /// Why a host is blocked or a page's frontier row settled when the admin took
 /// it out (Admin → Engines); taking it off the list lifts exactly these.
 pub const REASON_ADMIN_REMOVED: &str = "admin-removed";
@@ -1468,47 +1483,58 @@ impl Store {
 
     // -------------------------------------------------- the admin's lists
     /// The hosts, for the admin's list: those whose name contains `q` (any
-    /// case) and, with `state`, in that state; sorted by `sort` (`pages`, the
-    /// most first; `recent`, the last fetched first; else by name).
+    /// case) and, with `state`, in that state, each with its stored pages and
+    /// its title (see [`HostListing`]); sorted by `sort` (`pages`, the most
+    /// stored pages first; `recent`, the last fetched first; else by name).
     #[must_use]
-    pub fn list_hosts(&self, q: &str, state: &str, sort: &str) -> Vec<(&str, &HostRow)> {
+    pub fn list_hosts(&self, q: &str, state: &str, sort: &str) -> Vec<HostListing<'_>> {
+        // Per host: the stored pages, and the page that names it: a titled
+        // page before an untitled one, then the shortest address (the root,
+        // when it was fetched).
+        type Namer<'p> = (bool, usize, &'p str);
+        let mut by: HashMap<&str, (usize, Namer<'_>, &str)> = HashMap::new();
+        for p in self.pages.values() {
+            let title = p.title.as_deref().unwrap_or("").trim();
+            let key = (title.is_empty(), p.url.len(), p.url.as_str());
+            let e = by.entry(p.host.as_str()).or_insert((0, key, title));
+            e.0 += 1;
+            if key < e.1 {
+                e.1 = key;
+                e.2 = title;
+            }
+        }
         let q = q.trim().to_ascii_lowercase();
-        let mut out: Vec<(&str, &HostRow)> = self
+        let mut out: Vec<HostListing<'_>> = self
             .hosts
             .iter()
             .filter(|(h, row)| {
                 (q.is_empty() || h.contains(&q)) && (state.is_empty() || row.state == state)
             })
-            .map(|(h, row)| (h.as_str(), row))
+            .map(|(h, row)| {
+                let (pages, _, title) =
+                    by.get(h.as_str())
+                        .copied()
+                        .unwrap_or((0, (true, 0, ""), ""));
+                HostListing {
+                    host: h.as_str(),
+                    row,
+                    pages,
+                    title,
+                }
+            })
             .collect();
         match sort {
-            "pages" => out.sort_by(|a, b| b.1.pages_count.cmp(&a.1.pages_count).then(a.0.cmp(b.0))),
+            "pages" => out.sort_by(|a, b| b.pages.cmp(&a.pages).then(a.host.cmp(b.host))),
             "recent" => out.sort_by(|a, b| {
-                b.1.last_ok
+                b.row
+                    .last_ok
                     .unwrap_or(0.0)
-                    .total_cmp(&a.1.last_ok.unwrap_or(0.0))
-                    .then(a.0.cmp(b.0))
+                    .total_cmp(&a.row.last_ok.unwrap_or(0.0))
+                    .then(a.host.cmp(b.host))
             }),
-            _ => out.sort_by(|a, b| a.0.cmp(b.0)),
+            _ => out.sort_by(|a, b| a.host.cmp(b.host)),
         }
         out
-    }
-
-    /// Each host's front-page title: the title of its stored page with the
-    /// shortest address (the root, when it was fetched).
-    #[must_use]
-    pub fn front_titles(&self) -> HashMap<&str, &str> {
-        let mut best: HashMap<&str, (&str, &str)> = HashMap::new();
-        for p in self.pages.values() {
-            let title = p.title.as_deref().unwrap_or("");
-            let e = best
-                .entry(p.host.as_str())
-                .or_insert((p.url.as_str(), title));
-            if (p.url.len(), p.url.as_str()) < (e.0.len(), e.0) {
-                *e = (p.url.as_str(), title);
-            }
-        }
-        best.into_iter().map(|(h, (_, t))| (h, t)).collect()
     }
 
     /// The stored pages of `host` (every host when empty) whose URL or title

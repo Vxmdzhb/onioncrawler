@@ -714,3 +714,57 @@ fn a_hostile_entity_count_is_refused_before_it_is_reserved() {
         1
     );
 }
+
+#[test]
+fn the_admin_list_counts_stored_pages_and_names_each_host() {
+    let mut s = Store::new();
+    let put = |s: &mut Store, url: &str, host: &str, title: &str, hash: &str| {
+        s.store_page(
+            url,
+            host,
+            Some(title),
+            Some(hash),
+            Some(hash),
+            Some(200),
+            Some("text/html"),
+            None,
+            10.0,
+            false,
+            None,
+            None,
+            None,
+        );
+    };
+    s.ensure_host("a.onion", 1.0);
+    s.ensure_host("b.onion", 1.0);
+    s.ensure_host("c.onion", 1.0);
+    // a's root has no title: the shortest titled page names it.
+    put(&mut s, "http://a.onion/", "a.onion", "  ", "a0");
+    put(
+        &mut s,
+        "http://a.onion/longer/page",
+        "a.onion",
+        "Deep page",
+        "a1",
+    );
+    put(&mut s, "http://a.onion/about", "a.onion", "About A", "a2");
+    put(&mut s, "http://b.onion/x", "b.onion", "", "b0");
+    let l = s.list_hosts("", "", "pages");
+    let got: Vec<(&str, usize, &str)> = l.iter().map(|h| (h.host, h.pages, h.title)).collect();
+    assert_eq!(
+        got,
+        [
+            ("a.onion", 3, "About A"),
+            ("b.onion", 1, ""),
+            ("c.onion", 0, "")
+        ]
+    );
+    // Removed pages no longer count, though the host's counter keeps them.
+    let urls: std::collections::BTreeSet<String> = ["http://a.onion/about".to_string()].into();
+    s.apply_removals(&Default::default(), &urls, 11.0);
+    let a = s.list_hosts("a.onion", "", "pages");
+    assert_eq!(
+        (a[0].pages, a[0].title, a[0].row.pages_count),
+        (2, "Deep page", 3)
+    );
+}

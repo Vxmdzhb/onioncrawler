@@ -2204,25 +2204,24 @@ offline. Text only; no scripts or media.</p>\
             get(params, "state").unwrap_or(""),
             get(params, "sort").unwrap_or("pages"),
         );
-        let titles = store.front_titles();
         let rows: Vec<String> = all
             .iter()
             .skip((page - 1) * limit)
             .take(limit)
-            .map(|(h, r)| {
+            .map(|l| {
                 format!(
                     "{{\"host\":\"{}\",\"title\":\"{}\",\"state\":\"{}\",\"reason\":{},\"pages\":{},\"errors\":{},\"up\":{},\"last_ok\":{},\"first_seen\":{}}}",
-                    json_str(h),
-                    json_str(titles.get(h).copied().unwrap_or("")),
-                    json_str(&r.state),
-                    r.trapped_reason
+                    json_str(l.host),
+                    json_str(l.title),
+                    json_str(&l.row.state),
+                    l.row.trapped_reason
                         .as_deref()
                         .map_or_else(|| "null".to_string(), |t| format!("\"{}\"", json_str(t))),
-                    r.pages_count,
-                    r.error_count,
-                    r.up,
-                    opt_num(r.last_ok),
-                    opt_num(r.first_seen),
+                    l.pages,
+                    l.row.error_count,
+                    l.row.up,
+                    opt_num(l.row.last_ok),
+                    opt_num(l.row.first_seen),
                 )
             })
             .collect();
